@@ -1366,18 +1366,21 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  }
  static int parse_sfo(const char *path, sfo_info_t *info);
 
- static void scan_usb_saves(const char *garlic_path) {
+static void scan_usb_title_root(const char *garlic_path, const char *scoped_uid) {
      DIR *d = opendir(garlic_path);
      if (!d) return;
      struct dirent *ent;
      while ((ent = readdir(d))) {
          if (ent->d_name[0] == '.') continue;
-         char title_path[MAX_PATH_LEN];
-         snprintf(title_path, sizeof(title_path), "%s/%s", garlic_path, ent->d_name);
-         struct stat st;
-         if (stat(title_path, &st) < 0 || !S_ISDIR(st.st_mode)) continue;
+        char title_root[MAX_PATH_LEN];
+        snprintf(title_root, sizeof(title_root), "%s/%s", garlic_path, ent->d_name);
+        struct stat st;
+        if (stat(title_root, &st) < 0 || !S_ISDIR(st.st_mode)) continue;
 
-         DIR *td = opendir(title_path);
+        /* New exports are scoped by user to avoid collisions between profiles:
+         * GARLIC/user_<uid>/<title>/<save>. Accept the legacy
+         * GARLIC/<title>/<save> layout as well. */
+        DIR *td = opendir(title_root);
          if (!td) continue;
          struct dirent *se;
          while ((se = readdir(td))) {
@@ -1386,7 +1389,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              if (len > 4 && strcmp(se->d_name + len - 4, ".bin") == 0) continue;
 
              char filepath[MAX_PATH_LEN];
-             snprintf(filepath, sizeof(filepath), "%s/%s", title_path, se->d_name);
+            snprintf(filepath, sizeof(filepath), "%s/%s", title_root, se->d_name);
              struct stat fst;
              if (stat(filepath, &fst) < 0) continue;
              if (!S_ISREG(fst.st_mode) && !S_ISDIR(fst.st_mode)) continue;
@@ -1398,7 +1401,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              snprintf(s->save_name, sizeof(s->save_name), "%s", se->d_name);
              snprintf(s->dir_name, sizeof(s->dir_name), "%s_%s", ent->d_name, se->d_name);
              s->is_backup = (strncmp(se->d_name, "sdimg_sce_bu_", 13) == 0);
-             s->user_id[0] = 0;
+            snprintf(s->user_id, sizeof(s->user_id), "%s", scoped_uid ? scoped_uid : "");
              s->is_usb = 1;
              s->is_ps4 = 0;
              if (S_ISREG(fst.st_mode)) {
@@ -1422,6 +1425,26 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      }
      closedir(d);
  }
+
+static void scan_usb_saves(const char *garlic_path) {
+    DIR *d = opendir(garlic_path);
+    if (!d) return;
+    int has_scoped = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        if (ent->d_name[0] == '.') continue;
+        char path[MAX_PATH_LEN];
+        snprintf(path, sizeof(path), "%s/%s", garlic_path, ent->d_name);
+        struct stat st;
+        if (stat(path, &st) < 0 || !S_ISDIR(st.st_mode)) continue;
+        if (strncmp(ent->d_name, "user_", 5) == 0) {
+            has_scoped = 1;
+            scan_usb_title_root(path, ent->d_name + 5);
+        }
+    }
+    closedir(d);
+    if (!has_scoped) scan_usb_title_root(garlic_path, "");
+}
 
  static void scan_saves(void) {
      g_save_count = 0;
@@ -6361,8 +6384,12 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
          snprintf(tmp, sizeof(tmp), "%s/PS5", usb_base); mkdir(tmp, 0777);
          snprintf(tmp, sizeof(tmp), "%s/PS5/SAVEDATA", usb_base); mkdir(tmp, 0777);
          snprintf(tmp, sizeof(tmp), "%s/PS5/SAVEDATA/GARLIC", usb_base); mkdir(tmp, 0777);
+         char user_dir[MAX_PATH_LEN];
+         const char *export_uid = s->user_id[0] ? s->user_id : "unknown";
+         snprintf(user_dir, sizeof(user_dir), "%s/PS5/SAVEDATA/GARLIC/user_%s", usb_base, export_uid);
+         mkdir(user_dir, 0777);
          char title_dir[MAX_PATH_LEN];
-         snprintf(title_dir, sizeof(title_dir), "%s/PS5/SAVEDATA/GARLIC/%s", usb_base, s->title_id);
+         snprintf(title_dir, sizeof(title_dir), "%s/%s", user_dir, s->title_id);
          mkdir(title_dir, 0777);
          char save_dir[MAX_PATH_LEN];
          snprintf(save_dir, sizeof(save_dir), "%s/%s", title_dir, s->save_name);

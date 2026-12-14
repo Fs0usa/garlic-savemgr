@@ -541,6 +541,7 @@
     }
     .user-btn:hover { border-color: var(--ac); color: var(--ac) }
     .user-btn .arrow { font-size: 8px; color: var(--dm) }
+    .user-context { font-size: 10px; color: var(--dm); margin-right: 10px; white-space: nowrap }
     .user-dd {
       display: none; position: absolute; top: 100%; left: 0; margin-top: 4px;
       background: var(--s1); border: 1px solid var(--bd); border-radius: 8px;
@@ -560,6 +561,7 @@
 <!-- ── Navigation ──────────────────────────────────── -->
 <nav>
   <span class="logo">GARLICMGR</span>
+  <span class="user-context">SAVES FOR</span>
   <div class="user-sel" id="usersel">
     <button class="user-btn" onclick="toggleUserDD()"><span id="curuser" data-i18n="common.loading">Loading...</span> <span class="arrow">&#9662;</span></button>
     <div class="user-dd" id="userdd"></div>
