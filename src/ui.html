@@ -728,6 +728,29 @@ function log(m, c) {
   if (tab === 'logs') showLogText();
 }
 
+/* Browser errors and failed requests go to the Logs page with where they happened. */
+function noteError(text) {
+  const line = new Date().toLocaleTimeString() + '  ERROR ' + text;
+  if (logLines.length && logLines[logLines.length - 1].slice(line.indexOf('  ')) === line.slice(line.indexOf('  '))) return;
+  logLines.push(line);
+  if (tab === 'logs') showLogText();
+}
+window.addEventListener('error', e => noteError(e.message + ' at ' + (e.filename || 'page') + ':' + e.lineno + ':' + e.colno
+  + (e.error && e.error.stack ? '\n' + e.error.stack : '')));
+window.addEventListener('unhandledrejection', e => noteError('Unhandled: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason)));
+const rawFetch = window.fetch.bind(window);
+window.fetch = async (input, options) => {
+  const name = ((options && options.method) || 'GET') + ' ' + String(input && input.url || input).split('?')[0];
+  try {
+    const response = await rawFetch(input, options);
+    if (!response.ok && response.status !== 308) noteError(name + ' failed: HTTP ' + response.status + ' ' + response.statusText);
+    return response;
+  } catch (e) {
+    if (e.name !== 'AbortError') noteError(name + ' got no answer: ' + e.message);
+    throw e;
+  }
+};
+
 /* ── Logs page ─────────────────────────────────────── */
 function allLogsText() {
   return '== This browser ==\n' + (logLines.join('\n') || '(empty)')

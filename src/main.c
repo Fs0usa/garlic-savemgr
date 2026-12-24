@@ -47,6 +47,7 @@
  #include "CMP/instance_control.h"
  #include "CMP/second_layer.h"
 #include "CMP/https.h"
+#include "CMP/log.h"
 #ifndef GARLIC_VERSION
 #define GARLIC_VERSION "unversioned"
 #endif
@@ -105,35 +106,9 @@
  /* CMP shutdown state and pause helpers: CMP/lifecycle.c. */
 
  /* Separate mutex for log buffer */
- static pthread_mutex_t g_log_mtx = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_key_t g_request_key; /* "GET /api/..." of the request a thread serves */
  /* Separate mutex for cloud job/status state */
  static pthread_mutex_t g_cloud_mtx = PTHREAD_MUTEX_INITIALIZER;
-
- /* Ring log buffer for remote debug */
- #define LOG_BUF_SIZE (32 * 1024)
- static char g_logbuf[LOG_BUF_SIZE];
- static int g_logpos = 0;
- void logprintf(const char *fmt, ...) {
-     char tmp[1024] = {0};
-     va_list ap;
-     va_start(ap, fmt);
-     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-     va_end(ap);
-     printf("%s", tmp);
-     if (n > 0) {
-         if ((size_t)n >= sizeof(tmp)) n = (int)sizeof(tmp) - 1;
-         pthread_mutex_lock(&g_log_mtx);
-         /* Keep the newest lines: when full, drop the oldest half. */
-         if (g_logpos + n >= LOG_BUF_SIZE) {
-             int keep = g_logpos < LOG_BUF_SIZE / 2 ? g_logpos : LOG_BUF_SIZE / 2;
-             memmove(g_logbuf, g_logbuf + g_logpos - keep, (size_t)keep);
-             g_logpos = keep;
-         }
-         for (int i = 0; i < n && g_logpos < LOG_BUF_SIZE - 1; i++)
-             g_logbuf[g_logpos++] = tmp[i];
-         pthread_mutex_unlock(&g_log_mtx);
-     }
- }
 
  /* ── Save entry ─────────────────────────────────────────────────── */
  typedef struct {
@@ -196,14 +171,14 @@
      const char *db_path = "/system_data/priv/mms/app.db";
      sqlite3 *db = NULL;
      if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-         printf("[PManager] Cannot open app.db: %s\n", sqlite3_errmsg(db));
+         logprintf("[PManager] Cannot open app.db: %s\n", sqlite3_errmsg(db));
          if (db) sqlite3_close(db);
          return;
      }
      sqlite3_stmt *stmt = NULL;
      const char *sql = "SELECT titleId, titleName FROM tbl_contentinfo WHERE titleName IS NOT NULL";
      if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-         printf("[PManager] SQL error: %s\n", sqlite3_errmsg(db));
+         logprintf("[PManager] SQL error: %s\n", sqlite3_errmsg(db));
          sqlite3_close(db);
          return;
      }
@@ -224,7 +199,7 @@
      }
      sqlite3_finalize(stmt);
      sqlite3_close(db);
-     printf("[PManager] Loaded %d title names from app.db\n", g_title_count);
+     logprintf("[PManager] Loaded %d title names from app.db\n", g_title_count);
  }
 
  static const char *lookup_title(const char *title_id) {
@@ -279,7 +254,7 @@
      vsnprintf(req.message, sizeof(req.message), fmt, a);
      va_end(a);
      sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
-     printf("[PManager] %s\n", req.message);
+     logprintf("[PManager] %s\n", req.message);
  }
 
  /* ── Cloud backup config/status ────────────────────────────────── */
@@ -982,6 +957,8 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 }
 
  static void cloud_set_done(int ok, const char *message, const char *remote) {
+    if (message && message[0]) logprintf("[PManager] ERROR backup job ended: %s", message);
+    else logprintf("[PManager] backup job finished");
      pthread_mutex_lock(&g_cloud_mtx);
      g_cloud_state.running = 0;
      g_cloud_state.progress = ok ? 100 : g_cloud_state.progress;
@@ -1160,7 +1137,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          return -1;
      }
      int code = ftp_read_response(ftp);
-     if (code < 0) snprintf(err, err_sz, "FTP response read failed");
+     if (code < 0) snprintf(err, err_sz, "FTP server stopped answering (errno %d: %s)", errno, strerror(errno));
      return code;
  }
 
@@ -1185,7 +1162,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          return -1;
      }
      int code = ftp_read_response(ftp);
-     if (code < 0) snprintf(err, err_sz, "FTP response read failed");
+     if (code < 0) snprintf(err, err_sz, "FTP server stopped answering (errno %d: %s)", errno, strerror(errno));
      return code;
  }
 
@@ -1923,7 +1900,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      /* Read-only backup mounts discard the temporary image instead of copying it back. */
      if (g_local_copy[0] && g_mounted_path[0]) {
          if (!g_mount_discard_changes) {
-             printf("[PManager] Copying back %s -> %s\n", g_local_copy, g_mounted_path);
+             logprintf("[PManager] Copying back %s -> %s\n", g_local_copy, g_mounted_path);
              copy_file(g_local_copy, g_mounted_path);
          }
          unlink(g_local_copy);
@@ -4110,11 +4087,14 @@ static void cloud_retry_pending(const char *running) {
  }
 
 /* Returns non-zero when there will be no further attempt. */
-static int cloud_retry_wait(int attempt, const char *where) {
+static int cloud_retry_wait(int attempt, const char *where, const char *title, const char *why) {
+    int code = errno;
+    logprintf("[PManager] ERROR backup of %s to %s, attempt %d of %d: %s (last system error %d: %s)",
+              title, where, attempt, PM_ATTEMPTS, why && why[0] ? why : "no reason given",
+              code, code ? strerror(code) : "none");
     if (attempt >= PM_ATTEMPTS) return 1;
     char msg[128];
     snprintf(msg, sizeof(msg), "%.60s failed, attempt %d of %d soon", where, attempt + 1, PM_ATTEMPTS);
-    logprintf("[PManager] %s\n", msg);
     cloud_set_step(30, msg, NULL);
     return garlic_lifecycle_pause((unsigned)(PM_RETRY_DELAY * attempt)) != 0;
 }
@@ -4282,7 +4262,10 @@ static char *bk_ftp_list(ftp_client_t *ftp) {
 static int bk_scan_ftp(const cloud_ftp_config_t *cfg, bk_place_t *found) {
     ftp_client_t ftp;
     char err[256];
-    if (ftp_connect_login(&ftp, cfg, err, sizeof(err)) < 0) return 0;
+    if (ftp_connect_login(&ftp, cfg, err, sizeof(err)) < 0) {
+        logprintf("[PManager] ERROR cannot check backups on FTP %s:%d: %s", cfg->host, cfg->port, err);
+        return 0;
+    }
     const char *base = cfg->remote_path[0] ? cfg->remote_path : "/";
     int entered = bk_ftp_cwd(&ftp, base), ok = entered >= 0;
     char *titles = entered == 0 ? bk_ftp_list(&ftp) : NULL;
@@ -4593,11 +4576,12 @@ static void bk_send(int sock, const char *url) {
             int ok;
             for (int attempt = 1;; attempt++) {
                 target_err[0] = 0;
+                errno = 0;
                 ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.local.path,
                                                   target_title, target_user, remote_name,
                                                   target_path, sizeof(target_path),
                                                   target_err, sizeof(target_err)) == 0;
-                if (ok || cloud_retry_wait(attempt, "Local backup")) break;
+                if (ok || cloud_retry_wait(attempt, "Local backup", target_title, target_err)) break;
             }
             if (!ok) cloud_list_add(failed, sizeof(failed), "local");
             if (ok) {
@@ -4623,11 +4607,12 @@ static void bk_send(int sock, const char *url) {
             int ok;
             for (int attempt = 1;; attempt++) {
                 target_err[0] = 0;
+                errno = 0;
                 ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.usb.path,
                                                   target_title, target_user, remote_name,
                                                   target_path, sizeof(target_path),
                                                   target_err, sizeof(target_err)) == 0;
-                if (ok || cloud_retry_wait(attempt, "USB backup")) break;
+                if (ok || cloud_retry_wait(attempt, "USB backup", target_title, target_err)) break;
             }
             if (!ok) cloud_list_add(failed, sizeof(failed), "usb");
             if (ok) {
@@ -4656,9 +4641,10 @@ static void bk_send(int sock, const char *url) {
             int ok;
             for (int attempt = 1;; attempt++) {
                 target_err[0] = 0;
+                errno = 0;
                 ok = cloud_upload_zip_file(&cfg, remote_dir, remote_name, stage_path,
                                            iobuf, target_err, sizeof(target_err)) == 0;
-                if (ok || cloud_retry_wait(attempt, cfg.ftp.host)) break;
+                if (ok || cloud_retry_wait(attempt, cfg.ftp.host, target_title, target_err)) break;
             }
             if (!ok) {
                 char id[512];
@@ -4690,7 +4676,7 @@ static void bk_send(int sock, const char *url) {
             for (int attempt = 1;; attempt++) {
                 target_err[0] = 0;
                 ok = cloud_queue_staged_zip(stage_path, remote_name, target_err, sizeof(target_err)) == 0;
-                if (ok || cloud_retry_wait(attempt, "Drive queue")) break;
+                if (ok || cloud_retry_wait(attempt, "Drive queue", target_title, target_err)) break;
             }
             if (!ok) cloud_list_add(failed, sizeof(failed), "drive");
             if (ok) {
@@ -5099,6 +5085,10 @@ static void bk_send(int sock, const char *url) {
  }
 
  void http_json(int sock, const char *json) {
+    if (!strncmp(json, "{\"error\"", 8)) {
+        const char *request = pthread_getspecific(g_request_key);
+        logprintf("[PManager] ERROR %s -> %.700s", request ? request : "request", json);
+    }
      http_send(sock, "200 OK", "application/json", json, strlen(json));
  }
  static void http_ps5param_failure(int sock) {
@@ -5961,6 +5951,10 @@ static void cloud_send_pending(int sock) {
      /* Serve static HTML without lock */
      char method[8] = {0}, url[2048] = {0};
      sscanf(req, "%7s %2047s", method, url);
+     char request_name[256];
+     /* without the query string, which can carry private values */
+     snprintf(request_name,sizeof(request_name),"%s %.*s",method,(int)strcspn(url,"?"),url);
+     pthread_setspecific(g_request_key,request_name);
      if(garlic_lifecycle_http(sock,method,url,req,(size_t)n))return NULL;
 
      if (strcmp(method, "OPTIONS") == 0) {
@@ -6409,7 +6403,7 @@ static void cloud_send_pending(int sock) {
              http_json(sock, "{\"error\":\"Delete failed\"}"); return;
          }
          sync();
-         printf("[PManager] Deleted %s\n", fname);
+         logprintf("[PManager] Deleted %s\n", fname);
          http_json(sock, "{\"ok\":true}");
          return;
      }
@@ -6534,7 +6528,7 @@ static void cloud_send_pending(int sock) {
          close(fd);
          sync();
          free(dec);
-         printf("[PManager] Wrote %d bytes to %s\n", dec_len, fname);
+         logprintf("[PManager] Wrote %d bytes to %s\n", dec_len, fname);
          char json[128];
          snprintf(json, sizeof(json), "{\"ok\":true,\"size\":%d}", dec_len);
          http_json(sock, json);
@@ -6601,7 +6595,7 @@ static void cloud_send_pending(int sock) {
          close(fd);
          sync();
          free(dec);
-         printf("[PManager] Patched %d bytes at offset %lld in %s\n", (int)written, (long long)patch_off, fname);
+         logprintf("[PManager] Patched %d bytes at offset %lld in %s\n", (int)written, (long long)patch_off, fname);
          char json[128];
          snprintf(json, sizeof(json), "{\"ok\":true,\"written\":%d}", (int)written);
          http_json(sock, json);
@@ -7312,9 +7306,11 @@ static void cloud_send_pending(int sock) {
 
      /* GET /api/log */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/log") == 0) {
-         g_logbuf[g_logpos] = 0;
-         http_send(sock, "200 OK", "text/plain", g_logbuf, g_logpos);
-         return;
+        char *text = malloc(LOG_BUF_SIZE);
+        if (text) http_send(sock, "200 OK", "text/plain", text, log_copy(text, LOG_BUF_SIZE));
+        else http_json(sock, "{\"error\":\"Out of memory\"}");
+        free(text);
+        return;
      }
 
      /* ── Server-side editor APIs ─────────────────────────────────── */
@@ -7670,7 +7666,7 @@ static void cloud_send_pending(int sock) {
          if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create key file\"}"); return; }
          if(receive_web_image(sock,fd,"/data/save_files/_tmp_key.bin",body_start,body_in_buf,clen,iobuf)<0)return;
          size_t received=clen;
-         printf("[PManager] upload_key: received %zu bytes\n", received);
+         logprintf("[PManager] upload_key: received %zu bytes\n", received);
          http_json(sock, "{\"ok\":true}");
          return;
      }
@@ -7714,7 +7710,7 @@ static void cloud_send_pending(int sock) {
          if (body_in_buf > clen) body_in_buf = clen;
          if(receive_web_image(sock,fd,tmp,body_start,body_in_buf,clen,iobuf)<0)return;
          size_t received=clen;
-         printf("[PManager] decrypt_upload: received %zu bytes (ps4=%d)\n", received, is_ps4_dec);
+         logprintf("[PManager] decrypt_upload: received %zu bytes (ps4=%d)\n", received, is_ps4_dec);
 
          /* For PS4, rename uploaded key to match the expected .bin path */
          if (is_ps4_dec)
@@ -7782,7 +7778,7 @@ static void cloud_send_pending(int sock) {
              received += r;
          }
          close(fd);
-         printf("[PManager] import_encrypted: received %zu bytes (ps4=%d)\n", received, is_ps4_imp);
+         logprintf("[PManager] import_encrypted: received %zu bytes (ps4=%d)\n", received, is_ps4_imp);
 
          /* For PS4, rename uploaded key to match */
          if (is_ps4_imp)
@@ -7821,7 +7817,7 @@ static void cloud_send_pending(int sock) {
          }
          if (sfo_ret == -2) {
              /* Zeroed SFO — keep mounted, let UI handle via doImportFinish */
-             printf("[PManager] import_encrypted: zeroed param.sfo, passing to UI\n");
+             logprintf("[PManager] import_encrypted: zeroed param.sfo, passing to UI\n");
              char json[128];
              snprintf(json, sizeof(json),
                       "{\"ok\":true,\"sfo_zeroed\":true,\"title_id\":\"\",\"dir_name\":\"\","
@@ -7840,7 +7836,7 @@ static void cloud_send_pending(int sock) {
 
          /* Detect PS4 vs PS5 from SFO FORMAT field: "obs"=PS4, "ppr"=PS5 */
          g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
-         printf("[PManager] import_encrypted: FORMAT=%s -> %s\n",
+         logprintf("[PManager] import_encrypted: FORMAT=%s -> %s\n",
                 sfo.format, g_enc_ps4 ? "PS4" : "PS5");
 
          /* Get user's account_id for comparison */
@@ -7908,7 +7904,7 @@ static void cloud_send_pending(int sock) {
              if (r <= 0) break;
              received += r;
          }
-         printf("[PManager] encrypt_upload: received %zu bytes zip\n", received);
+         logprintf("[PManager] encrypt_upload: received %zu bytes zip\n", received);
          chives_geometry_t original;
          int preserve_geometry = chives_zip_geometry(tar_data,received,&original);
          if (received != clen || preserve_geometry < 0 || (preserve_geometry && original.is_ps4)) {
@@ -7962,14 +7958,14 @@ static void cloud_send_pending(int sock) {
              http_json(sock,json); return;
          }
          if (ret < 0) {
-             printf("[PManager] UfsAllocate failed (0x%x), using ftruncate\n", ret);
+             logprintf("[PManager] UfsAllocate failed (0x%x), using ftruncate\n", ret);
              if (ftruncate(imgfd, img_size) < 0) {
                  close(imgfd); free(tar_data); unlink(tmp);
                  http_json(sock, "{\"error\":\"Cannot allocate image\"}"); return;
              }
          }
          close(imgfd);
-         printf("[PManager] Created image file %llu bytes\n", (unsigned long long)img_size);
+         logprintf("[PManager] Created image file %llu bytes\n", (unsigned long long)img_size);
 
          /* Step 2: Format PPR and initialize its metadata region. */
          CreateOpt copt;
@@ -7982,7 +7978,7 @@ static void cloud_send_pending(int sock) {
              http_json(sock, "{\"error\":\"PprCreate not available\"}"); return;
          }
          ret = chives_ppr_create(&copt, tmp, img_size, preserve_geometry ? &original : NULL, native_allocation);
-         printf("[PManager] PprCreate returned 0x%x\n", ret);
+         logprintf("[PManager] PprCreate returned 0x%x\n", ret);
          if (ret < 0) {
              free(tar_data); unlink(tmp);
              char json[128];
@@ -7993,7 +7989,7 @@ static void cloud_send_pending(int sock) {
              free(tar_data); unlink(tmp);
              http_json(sock,"{\"error\":\"Formatter geometry mismatch\"}"); return;
          }
-         printf("[PManager] Formatted PFS image OK\n");
+         logprintf("[PManager] Formatted PFS image OK\n");
 
  cow_image_ready:
 
@@ -8020,7 +8016,7 @@ static void cloud_send_pending(int sock) {
          snprintf(g_mounted_path, sizeof(g_mounted_path), "%s", tmp);
          g_local_copy[0] = 0;
          g_mounted = 1;
-         printf("[PManager] Mounted new PFS (handle=%d)\n", ret);
+         logprintf("[PManager] Mounted new PFS (handle=%d)\n", ret);
 
          /* Step 4: Extract zip into mounted PFS */
          int files = extract_zip(g_mount_point, tar_data, received);
@@ -8032,7 +8028,7 @@ static void cloud_send_pending(int sock) {
              http_json(sock,"{\"error\":\"Failed to copy ZIP files into the save image\"}"); return;
          }
          sync();
-         printf("[PManager] Extracted %d files for encrypt\n", files);
+         logprintf("[PManager] Extracted %d files for encrypt\n", files);
 
          /* A decrypted save downloaded from a PS5 console carries the real
           * param.sfo (recovered from the PS5PARAM blob).  Make sure it lands at
@@ -8542,7 +8538,7 @@ static void cloud_send_pending(int sock) {
                  http_json(sock, "{\"error\":\"Cannot generate sealed key\"}"); return;
              }
              memcpy(g_sealed_key, kbuf, 96);
-             printf("[PManager] create_pfs: PS4 sealed key generated (keyset=%d)\n",
+             logprintf("[PManager] create_pfs: PS4 sealed key generated (keyset=%d)\n",
                     (kbuf[9] << 8) | kbuf[8]);
 
              /* Decrypt sealed key via pfsmgr */
@@ -8561,7 +8557,7 @@ static void cloud_send_pending(int sock) {
              }
              memcpy(ckey, kbuf + 0x60, 0x20);
              free(kbuf);
-             printf("[PManager] create_pfs: PS4 sealed key decrypted OK\n");
+             logprintf("[PManager] create_pfs: PS4 sealed key decrypted OK\n");
          }
 
          int imgfd = open(tmp, O_CREAT | O_TRUNC | O_RDWR, 0777);
@@ -8577,14 +8573,14 @@ static void cloud_send_pending(int sock) {
              http_json(sock,json); return;
          }
          if (ret < 0) {
-             printf("[PManager] UfsAllocate failed (0x%x), using ftruncate\n", ret);
+             logprintf("[PManager] UfsAllocate failed (0x%x), using ftruncate\n", ret);
              if (ftruncate(imgfd, img_size) < 0) {
                  close(imgfd); unlink(tmp);
                  http_json(sock, "{\"error\":\"Cannot allocate image\"}"); return;
              }
          }
          close(imgfd);
-         printf("[PManager] create_pfs: image %llu bytes\n", (unsigned long long)img_size);
+         logprintf("[PManager] create_pfs: image %llu bytes\n", (unsigned long long)img_size);
 
          CreateOpt copt;
          memset(&copt, 0, sizeof(copt));
@@ -8616,7 +8612,7 @@ static void cloud_send_pending(int sock) {
          if (!is_ps4 && !preserve_geometry && garlic_creation_record_current(tmp) < 0) {
             http_json(sock, "{\"error\":\"Cannot record fresh image geometry\"}"); return;
         }
-        printf("[PManager] create_pfs: formatted OK (%s)\n", is_ps4 ? "PS4" : "PS5");
+        logprintf("[PManager] create_pfs: formatted OK (%s)\n", is_ps4 ? "PS4" : "PS5");
 
          snprintf(g_mount_point, sizeof(g_mount_point), "/data/mount_sd");
          mkdir(g_mount_point, 0777);
@@ -8641,7 +8637,7 @@ static void cloud_send_pending(int sock) {
          snprintf(g_mounted_path, sizeof(g_mounted_path), "%s", tmp);
          g_local_copy[0] = 0;
          g_mounted = 1;
-         printf("[PManager] create_pfs: mounted at %s\n", g_mount_point);
+         logprintf("[PManager] create_pfs: mounted at %s\n", g_mount_point);
 
          if (is_ps4) {
             http_json(sock, "{\"ok\":true}");
@@ -8698,7 +8694,7 @@ static void cloud_send_pending(int sock) {
          /* Delete all contents */
          delete_recursive(g_mount_point);
          sync();
-         printf("[PManager] mount_copy: cleared contents\n");
+         logprintf("[PManager] mount_copy: cleared contents\n");
 
          /* Return empty file list */
          char json[1024];
@@ -8786,7 +8782,7 @@ static void cloud_send_pending(int sock) {
              if (bfd >= 0) {
                  write(bfd, g_sealed_key, 96);
                  close(bfd);
-                 printf("[PManager] download_new: wrote .bin sealed key\n");
+                 logprintf("[PManager] download_new: wrote .bin sealed key\n");
              }
          }
 
@@ -8920,7 +8916,7 @@ static void cloud_send_pending(int sock) {
              received += r;
          }
          close(fd);
-         printf("[PManager] resign: received %zu bytes (ps4=%d)\n", received, is_ps4);
+         logprintf("[PManager] resign: received %zu bytes (ps4=%d)\n", received, is_ps4);
 
          /* For PS4: rename uploaded .bin key to match image name */
          if (is_ps4) {
@@ -8982,7 +8978,7 @@ static void cloud_send_pending(int sock) {
              if (have_uid) {
                  resign_uid = uid;
                  resign_uid_ptr = &resign_uid;
-                 printf("[PManager] resign: patched user_id to 0x%x\n", uid);
+                 logprintf("[PManager] resign: patched user_id to 0x%x\n", uid);
              }
          }
          int owner_ret = is_ps4 ? (resign_uid_ptr ?
@@ -8993,7 +8989,7 @@ static void cloud_send_pending(int sock) {
              if (is_ps4) unlink("/data/save_files/_tmp_resign.bin");
              http_json(sock, "{\"error\":\"Cannot restore ownership. PS4 requires a fresh local save for the same game and slot under the target user.\"}"); return;
          }
-         printf("[PManager] resign: patched account ID to %s (%s)\n", aid_hex, is_ps4 ? "PS4" : "PS5");
+         logprintf("[PManager] resign: patched account ID to %s (%s)\n", aid_hex, is_ps4 ? "PS4" : "PS5");
 
          /* PS5: capture the patched SFO for the header blob before unmount. */
          uint8_t resign_sfo[0x8000];
@@ -9109,7 +9105,7 @@ static void cloud_send_pending(int sock) {
              int sfo_ret2 = parse_sfo(sfo_path, &sfo);
              if (sfo_ret2 == -2) {
                  /* Zeroed SFO — regenerate from DB */
-                 printf("[PManager] import_usb: zeroed param.sfo (encrypted), regenerating\n");
+                 logprintf("[PManager] import_usb: zeroed param.sfo (encrypted), regenerating\n");
                  char uid_hex_tmp[16] = {0};
                  char *uidp_tmp = strstr(url, "uid=");
                  if (uidp_tmp) { strncpy(uid_hex_tmp, uidp_tmp + 4, sizeof(uid_hex_tmp) - 1);
@@ -9174,7 +9170,7 @@ static void cloud_send_pending(int sock) {
 
              /* Detect PS4/PS5 from FORMAT */
              g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
-             printf("[PManager] import_usb: encrypted %s/%s FORMAT=%s %s\n",
+             logprintf("[PManager] import_usb: encrypted %s/%s FORMAT=%s %s\n",
                     sfo.title_id, sfo.dir_name, sfo.format, g_enc_ps4 ? "PS4" : "PS5");
 
              /* Get user info */
@@ -9199,7 +9195,7 @@ static void cloud_send_pending(int sock) {
              int owner_result = patch_import_sfo_owner(sfo_path, sfo.account_id, uid_hex, uid, g_enc_ps4, &local_aid);
              const char *owner_warning = import_owner_warning(owner_result);
              if (owner_warning[0]) logprintf("[PManager] WARNING: %s\n", owner_warning);
-             printf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
+             logprintf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
                     (unsigned long long)local_aid, uid);
 
              /* Copy icon before unmount */
@@ -9356,8 +9352,8 @@ static void cloud_send_pending(int sock) {
                          (long long)(int64_t)aid_val, uid, sfo.title_id,(unsigned long long)import_usage.system_blocks);
                  }
                  ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
-                 if (ret != SQLITE_OK) { printf("[PManager] import_usb: DB error: %s\n", err_msg); sqlite3_free(err_msg); }
-                 else printf("[PManager] import_usb: DB %s OK\n", db_exists ? "updated" : "inserted");
+                 if (ret != SQLITE_OK) { logprintf("[PManager] import_usb: DB error: %s\n", err_msg); sqlite3_free(err_msg); }
+                 else logprintf("[PManager] import_usb: DB %s OK\n", db_exists ? "updated" : "inserted");
                  sqlite3_close(db);
              }
 
@@ -9376,7 +9372,7 @@ static void cloud_send_pending(int sock) {
          int sfo_ret = parse_sfo(sfo_path, &sfo);
          if (sfo_ret == -2) {
              /* Zeroed param.sfo — regenerate from DB + save entry */
-             printf("[PManager] import_usb: zeroed param.sfo, regenerating from DB\n");
+             logprintf("[PManager] import_usb: zeroed param.sfo, regenerating from DB\n");
 
              /* Get uid for DB lookup */
              char uid_hex_tmp[16] = {0};
@@ -9440,7 +9436,7 @@ static void cloud_send_pending(int sock) {
                           db_uid, db_gtid[0] ? db_gtid : NULL,
                           db_is_ps4 || s->is_ps4,
                           g_params_hmac_valid ? g_params_hmac : NULL);
-             printf("[PManager] import_usb: regenerated param.sfo for %s/%s\n",
+             logprintf("[PManager] import_usb: regenerated param.sfo for %s/%s\n",
                     s->title_id, lookup_dir);
 
              /* Re-parse the generated SFO */
@@ -9453,7 +9449,7 @@ static void cloud_send_pending(int sock) {
          /* Detect PS4/PS5 from FORMAT */
          int is_ps4 = sfo_is_ps4(&sfo, 0);
          g_enc_ps4 = is_ps4;
-         printf("[PManager] import_usb: %s/%s FORMAT=%s %s\n",
+         logprintf("[PManager] import_usb: %s/%s FORMAT=%s %s\n",
                 sfo.title_id, sfo.dir_name, sfo.format, is_ps4 ? "PS4" : "PS5");
 
          /* Get user info */
@@ -9564,7 +9560,7 @@ static void cloud_send_pending(int sock) {
                  http_json(sock, "{\"error\":\"Cannot generate sealed key\"}"); return;
              }
              memcpy(g_sealed_key, kbuf, 96);
-             printf("[PManager] import_usb: PS4 sealed key generated\n");
+             logprintf("[PManager] import_usb: PS4 sealed key generated\n");
 
              /* Decrypt sealed key */
              memset(kbuf, 0, 0x100);
@@ -9612,7 +9608,7 @@ static void cloud_send_pending(int sock) {
              unlink(tmp);
              http_json(sock,"{\"error\":\"Formatter geometry mismatch\"}"); return;
          }
-         printf("[PManager] import_usb: PFS formatted (%s)\n", is_ps4 ? "PS4" : "PS5");
+         logprintf("[PManager] import_usb: PFS formatted (%s)\n", is_ps4 ? "PS4" : "PS5");
 
          /* Mount PFS */
          snprintf(g_mount_point, sizeof(g_mount_point), "/data/mount_sd");
@@ -9645,7 +9641,7 @@ static void cloud_send_pending(int sock) {
              http_json(sock,"{\"error\":\"Failed to copy USB files into image capacity\"}"); return;
          }
          sync();
-         printf("[PManager] import_usb: copied files into PFS\n");
+         logprintf("[PManager] import_usb: copied files into PFS\n");
 
          /* Resign param.sfo */
          uint64_t local_aid = 0;
@@ -9654,7 +9650,7 @@ static void cloud_send_pending(int sock) {
          int owner_result = patch_import_sfo_owner(pfs_sfo, sfo.account_id, uid_hex, uid, is_ps4, &local_aid);
          const char *owner_warning = import_owner_warning(owner_result);
          if (owner_warning[0]) logprintf("[PManager] WARNING: %s\n", owner_warning);
-         printf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
+         logprintf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
                 (unsigned long long)local_aid, uid);
 
          /* Copy icon before unmount */
@@ -9731,7 +9727,7 @@ static void cloud_send_pending(int sock) {
              if (bfd >= 0) {
                  write(bfd, g_sealed_key, 96);
                  close(bfd);
-                 printf("[PManager] import_usb: wrote PS4 .bin key -> %s\n", bin_dst);
+                 logprintf("[PManager] import_usb: wrote PS4 .bin key -> %s\n", bin_dst);
              }
          }
 
@@ -9825,10 +9821,10 @@ static void cloud_send_pending(int sock) {
              }
              ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
              if (ret != SQLITE_OK) {
-                 printf("[PManager] import_usb: DB error: %s\n", err_msg);
+                 logprintf("[PManager] import_usb: DB error: %s\n", err_msg);
                  sqlite3_free(err_msg);
              } else {
-                 printf("[PManager] import_usb: DB %s OK\n", db_exists ? "updated" : "inserted");
+                 logprintf("[PManager] import_usb: DB %s OK\n", db_exists ? "updated" : "inserted");
              }
              sqlite3_close(db);
          }
@@ -9943,7 +9939,7 @@ static void cloud_send_pending(int sock) {
          }
          /* Detect PS4 vs PS5 from SFO FORMAT field: "obs"=PS4, "ppr"=PS5 */
          g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
-         printf("[PManager] import: title_id=%s dir=%s title=%s blocks=%llu FORMAT=%s %s\n",
+         logprintf("[PManager] import: title_id=%s dir=%s title=%s blocks=%llu FORMAT=%s %s\n",
                 sfo.title_id, sfo.dir_name, sfo.main_title, (unsigned long long)sfo.blocks,
                 sfo.format, g_enc_ps4 ? "(PS4)" : "(PS5)");
 
@@ -9987,7 +9983,7 @@ static void cloud_send_pending(int sock) {
          int owner_result = patch_import_sfo_owner(sfo_path, sfo.account_id, uid_hex, uid, g_enc_ps4, &local_aid);
          const char *owner_warning = import_owner_warning(owner_result);
          if (owner_warning[0]) logprintf("[PManager] WARNING: %s\n", owner_warning);
-         printf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
+         logprintf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
                 (unsigned long long)local_aid, uid);
 
          /* Copy icon before unmount */
@@ -10083,7 +10079,7 @@ static void cloud_send_pending(int sock) {
 
          /* Copy encrypted image to final location */
          int from_usb = (strncmp(tmp_path, "/mnt/usb", 8) == 0);
-         printf("[PManager] import: copying %s -> %s\n", tmp_path, sd_dst);
+         logprintf("[PManager] import: copying %s -> %s\n", tmp_path, sd_dst);
          if (copy_file(tmp_path, sd_dst) < 0) {
              if (!from_usb) unlink(tmp_path);
              if (icon_tmp[0]) unlink(icon_tmp);
@@ -10102,7 +10098,7 @@ static void cloud_send_pending(int sock) {
              snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
              if (copy_file(bin_src, bin_dst) == 0) {
                  chmod(bin_dst, 0644);
-                 printf("[PManager] import: PS4 .bin key -> %s\n", bin_dst);
+                 logprintf("[PManager] import: PS4 .bin key -> %s\n", bin_dst);
              } else {
                  logprintf("[PManager] import: failed to copy .bin key %s -> %s (errno=%d)\n", bin_src, bin_dst, errno);
                  if (icon_tmp[0]) unlink(icon_tmp);
@@ -10122,7 +10118,7 @@ static void cloud_send_pending(int sock) {
              recursive_mkdir(icon_dir);
              copy_file(icon_tmp, icon_dst);
              unlink(icon_tmp);
-             printf("[PManager] import: icon -> %s\n", icon_dst);
+             logprintf("[PManager] import: icon -> %s\n", icon_dst);
          }
 
          /* Update savedata.db — PS4: savedata/, PS5: savedata_prospero/ */
@@ -10143,7 +10139,7 @@ static void cloud_send_pending(int sock) {
          sqlite3 *db = NULL;
          int ret = sqlite3_open(db_path, &db);
          if (ret != SQLITE_OK) {
-             printf("[PManager] import: cannot open savedata.db: %s\n", sqlite3_errmsg(db));
+             logprintf("[PManager] import: cannot open savedata.db: %s\n", sqlite3_errmsg(db));
              if (db) sqlite3_close(db);
              /* Save is already copied, just DB update failed */
              char json[1024];
@@ -10251,10 +10247,10 @@ static void cloud_send_pending(int sock) {
 
          ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
          if (ret != SQLITE_OK) {
-             printf("[PManager] import: DB error: %s\n", err_msg);
+             logprintf("[PManager] import: DB error: %s\n", err_msg);
              sqlite3_free(err_msg);
          } else {
-             printf("[PManager] import: DB %s OK\n", exists ? "updated" : "inserted");
+             logprintf("[PManager] import: DB %s OK\n", exists ? "updated" : "inserted");
          }
          sqlite3_close(db);
 
@@ -10665,7 +10661,7 @@ static void cloud_send_pending(int sock) {
 
          /* Delete the save file */
          unlink(s->path);
-         printf("[PManager] delete_save: %s\n", s->path);
+         logprintf("[PManager] delete_save: %s\n", s->path);
 
          /* Delete .bin companion for PS4 */
          if (s->is_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0) {
@@ -10696,10 +10692,10 @@ static void cloud_send_pending(int sock) {
                  char *err_msg = NULL;
                  int ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
                  if (ret != SQLITE_OK) {
-                     printf("[PManager] delete_save DB error: %s\n", err_msg);
+                     logprintf("[PManager] delete_save DB error: %s\n", err_msg);
                      sqlite3_free(err_msg);
                  } else {
-                     printf("[PManager] delete_save: removed %s/%s from %s DB\n",
+                     logprintf("[PManager] delete_save: removed %s/%s from %s DB\n",
                             s->title_id, dir_name, sd);
                  }
                  sqlite3_close(db);
@@ -10759,7 +10755,7 @@ static void cloud_send_pending(int sock) {
 
              /* Delete the save file */
              unlink(g_saves[i].path);
-             printf("[PManager] delete: %s\n", g_saves[i].path);
+             logprintf("[PManager] delete: %s\n", g_saves[i].path);
 
              /* Delete .bin companion for PS4 */
              if (g_saves[i].is_ps4 && strncmp(g_saves[i].save_name, "sdimg_", 6) == 0) {
@@ -10808,10 +10804,10 @@ static void cloud_send_pending(int sock) {
                  char *err_msg = NULL;
                  int ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
                  if (ret != SQLITE_OK) {
-                     printf("[PManager] delete DB error: %s\n", err_msg);
+                     logprintf("[PManager] delete DB error: %s\n", err_msg);
                      sqlite3_free(err_msg);
                  } else {
-                     printf("[PManager] delete: removed %s from %s DB\n", tid, sd);
+                     logprintf("[PManager] delete: removed %s from %s DB\n", tid, sd);
                  }
                  sqlite3_close(db);
              }
@@ -11049,6 +11045,12 @@ static void cloud_send_pending(int sock) {
       * v1.1.6 for the equivalent bug in the worker. */
      umask(0);
 
+     pthread_key_create(&g_request_key, NULL);
+     mkdir("/data/garlic", 0777);
+     log_open("/data/garlic/pmanager.log");
+     log_catch_crashes((void *)main);
+     logprintf("[PManager] ── started %s, pid %d ──", PM_VERSION, (int)getpid());
+
      sceUserServiceInitialize(0);
      kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
      signal(SIGPIPE, SIG_IGN);
@@ -11072,7 +11074,7 @@ static void cloud_send_pending(int sock) {
      void *vsh = dlopen("libSceFsInternalForVsh.sprx", RTLD_LAZY);
      if (vsh) {
          g_pprCreate = (PprCreateFn)dlsym(vsh, "sceFsCreatePprPfsSaveDataImage");
-         printf("[PManager] PprCreate: %s\n", g_pprCreate ? "available" : "not found");
+         logprintf("[PManager] PprCreate: %s\n", g_pprCreate ? "available" : "not found");
      }
 
      /* Force unmount any stale mounts from previous runs */
@@ -11099,9 +11101,9 @@ static void cloud_send_pending(int sock) {
 
      printf("=== PManager for PS5 by earthonion ===\n");
      if (net_init_once() == 0)
-         printf("[PManager] sceNetInit OK (outbound FTP enabled)\n");
+         logprintf("[PManager] sceNetInit OK (outbound FTP enabled)\n");
      else
-         printf("[PManager] sceNetInit failed; cloud FTP uploads may not work\n");
+         logprintf("[PManager] sceNetInit failed; cloud FTP uploads may not work\n");
      notify("PManager v" PM_VERSION ": port %d", PORT);
      bk_load();
      bk_check_async();

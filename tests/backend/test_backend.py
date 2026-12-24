@@ -376,6 +376,35 @@ class BackendTest(unittest.TestCase):
         api("/api/backups/drive?id=" + TITLE, {})
         self.assertEqual(self.places(refresh=True)["drive"][0], [TITLE])
 
+    # ── logs ────────────────────────────────────────────────────
+
+    def test_log_explains_a_failed_backup_and_survives_a_restart(self):
+        server = self.ftp(fail=True)
+        self.configure(server)
+        self.backup("ftp")
+        for _ in range(2):
+            log = call("/api/log")
+            self.assertIn(f"backup of {TITLE} to 127.0.0.1, attempt 3 of 3", log)
+            self.assertIn("550 disk full", log)
+            self.assertIn("ERROR backup job ended", log)
+            self.processes[-1].kill()
+            self.processes[-1].wait()
+            self.start()
+
+    def test_log_names_the_request_that_failed(self):
+        self.assertIn("error", api("/api/editor/open?name=secret-name"))
+        log = call("/api/log")
+        self.assertIn('ERROR GET /api/editor/open -> {"error"', log)
+        self.assertNotIn("secret-name", log)
+
+    def test_a_crash_leaves_a_stack_trace(self):
+        self.processes[-1].send_signal(signal.SIGSEGV)
+        self.processes[-1].wait(10)
+        self.start()
+        log = call("/api/log")
+        self.assertIn("CRASH: signal 11 (invalid memory access)", log)
+        self.assertIn("called from 0x", log)
+
     # ── linking Google Drive ────────────────────────────────────
 
     def google(self, answers):

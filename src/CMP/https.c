@@ -1,4 +1,5 @@
 #include "https.h"
+#include "log.h"
 
 #include <pthread.h>
 #include <stdint.h>
@@ -31,6 +32,9 @@ static int https_template(void) {
     if (pool >= 0 && ssl < 0) ssl = sceSslInit(256 * 1024);
     if (ssl >= 0 && context < 0) context = sceHttp2Init(pool, ssl, 256 * 1024, 4);
     if (context >= 0 && g_template < 0) g_template = sceHttp2CreateTemplate(context, "PManager", 3, 1);
+    if (g_template < 0)
+        logprintf("[PManager] ERROR HTTPS setup: net pool 0x%x, SSL 0x%x, HTTP/2 0x%x, template 0x%x",
+                  (unsigned)pool, (unsigned)ssl, (unsigned)context, (unsigned)g_template);
     int result = g_template;
     pthread_mutex_unlock(&g_https_mtx);
     return result;
@@ -47,6 +51,7 @@ int cmp_https_request(const char *method, const char *url, const char *auth,
     if (request < 0) {
         snprintf(err, err_cap, "The PS5 could not start an HTTPS connection (0x%x)",
                  (unsigned)(template_id < 0 ? template_id : request));
+        logprintf("[PManager] ERROR %s %.*s: %s", method, (int)strcspn(url, "?"), url, err);
         return -1;
     }
     /* Without limits a stalled connection would also block stopping PManager. */
@@ -70,5 +75,11 @@ int cmp_https_request(const char *method, const char *url, const char *auth,
         status = code;
     }
     sceHttp2DeleteRequest(request);
+    /* The query and request body can hold secrets; an error reply does not. */
+    if (status < 0)
+        logprintf("[PManager] ERROR %s %.*s: %s", method, (int)strcspn(url, "?"), url, err);
+    else if (status >= 400 && !(out_cap && strstr(out, "authorization_pending")))
+        logprintf("[PManager] ERROR %s %.*s: HTTP %d %.300s", method, (int)strcspn(url, "?"), url,
+                  status, out_cap ? out : "");
     return status;
 }

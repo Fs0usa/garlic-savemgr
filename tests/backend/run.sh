@@ -6,7 +6,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-flags=(-std=gnu11 -g -O1 -D_GNU_SOURCE -I"$root/tests/backend/include" -I"$root/src" -I"$out")
+flags=(-std=gnu11 -g -O1 -D_GNU_SOURCE -fno-omit-frame-pointer -I"$root/tests/backend/include" -I"$root/src" -I"$out")
 
 sed 's/__VERSION__/vtest/g' "$root/src/ui.html" > "$out/src_ui_html"
 (cd "$out" && xxd -i src_ui_html > ui.h)
