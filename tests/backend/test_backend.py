@@ -11,6 +11,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -27,7 +28,9 @@ class FtpServer:
     """Just enough FTP for the uploader. Keeps every stored file in memory."""
 
     def __init__(self, fail=False, delay=0.0):
+        # fail: True refuses every upload, a number refuses that many.
         self.fail, self.delay, self.files, self.logins = fail, delay, {}, []
+        self.stores = 0
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -65,7 +68,8 @@ class FtpServer:
                     port = data.getsockname()[1]
                     reply(f"227 Entering Passive Mode (127,0,0,1,{port >> 8},{port & 255})")
                 elif command == "STOR":
-                    if self.fail:
+                    self.stores += 1
+                    if self.fail is True or self.stores <= self.fail:
                         reply("550 disk full")
                         continue
                     reply("150 send it")
@@ -264,6 +268,54 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(self.processes[0].wait(timeout=30), 0)
         self.assertIsNone(new.poll())
         self.assertEqual(wait_for(lambda: api("/api/home"), "the new copy to listen"), layout)
+
+    # ── retries ─────────────────────────────────────────────────
+
+    def test_a_passing_failure_is_retried(self):
+        server = self.ftp(fail=2)
+        self.configure(server)
+        job = self.backup("ftp")
+        self.assertTrue(job["last_ok"], job)
+        self.assertEqual((job["failed"], server.stores), ("", 3))
+        self.assertEqual(self.stored(server), self.expected)
+
+    def test_retry_sends_only_to_the_server_that_failed(self):
+        broken, good = self.ftp(fail=True), self.ftp()
+        self.configure(broken, good)
+        job = self.backup("ftp")
+        self.assertEqual(job["failed"], f"ftp:127.0.0.1:{broken.port}:user0")
+        self.assertEqual((broken.stores, good.stores), (3, 1))
+        broken.fail = False
+        only = urllib.parse.quote(job["failed"])
+        api(f"/api/cloud/upload_title?id={TITLE}&target=ftp&only={only}")
+        wait_for(lambda: not self.job()["running"], "the retry")
+        self.assertEqual(good.stores, 1, "the good server must not get a second copy")
+        self.assertEqual(self.stored(broken), self.expected)
+
+    def pending(self):
+        return api("/api/cloud/pending")["pending"]
+
+    def fail_automatic_backup(self):
+        server = self.ftp(fail=True)
+        self.configure(server, auto=True)
+        self.play(change=True)
+        wait_for(lambda: self.pending() == [TITLE] and not self.job()["running"], "the failed backup to be remembered")
+        return server
+
+    def test_failed_automatic_backup_is_repeated_until_it_works(self):
+        server = self.fail_automatic_backup()
+        server.fail = False
+        wait_for(lambda: server.files and not self.pending(), "the later attempt")
+        self.assertEqual(self.stored(server), self.expected)
+
+    def test_failed_automatic_backup_survives_a_restart(self):
+        server = self.fail_automatic_backup()
+        self.processes[0].kill()
+        self.processes[0].wait()
+        server.fail = False
+        self.start()
+        wait_for(lambda: server.files and not self.pending(), "the attempt after restarting")
+        self.assertEqual(self.stored(server), self.expected)
 
     # ── launching through Payload Manager ───────────────────────
 

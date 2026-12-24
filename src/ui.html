@@ -555,6 +555,7 @@
     .queue-track div { height: 100%; background: var(--ac) }
     .queue-row.done .queue-track div { background: #3fbf7f }
     .queue-row.failed { border-color: #a54a4a }
+    .queue-row .btn { margin-top: 10px }
     .queue-row small { display: block; font-size: 11px; color: var(--dm); overflow-wrap: anywhere }
     .logw[hidden] { display: none }
     .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
@@ -4824,7 +4825,7 @@ function waitCloudUploadDone(onProgress) {
         }
         clearInterval(iv);
         if (d.last_ok) resolve(d);
-        else reject(new Error(d.last_error || d.config_error || 'Cloud upload failed'));
+        else reject(Object.assign(new Error(d.last_error || d.config_error || 'Cloud upload failed'), { only: d.failed }));
       } catch (e) {
         clearInterval(iv);
         reject(e);
@@ -4854,13 +4855,20 @@ function gameName(titleId) {
 
 const BACKUP_NAMES = { cloud: 'Cloud backup', usb: 'USB backup', local: 'Local backup' };
 
-async function uploadTitleTo(titleId, target, onProgress) {
+/* only: the destinations to repeat, as reported by a previous failure. */
+async function uploadTitleTo(titleId, target, onProgress, only) {
   cloudBusy = true;
   try {
-    const r = await fetch('/api/cloud/upload_title?id=' + encodeURIComponent(titleId) + '&mode=enc&uid=' + encodeURIComponent(curUid) + '&target=' + target);
+    const r = await fetch('/api/cloud/upload_title?id=' + encodeURIComponent(titleId) + '&mode=enc&uid=' + encodeURIComponent(curUid) + '&target=' + target
+      + (only ? '&only=' + encodeURIComponent(only) : ''));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
-    await waitCloudUploadDone(onProgress);
+    const done = await waitCloudUploadDone(onProgress);
+    /* One destination can fail while another succeeds. */
+    if (done.failed) {
+      const where = done.failed.split('\n').map(id => id.startsWith('ftp:') ? 'FTP ' + id.split(':')[1] : id).join(', ');
+      throw Object.assign(new Error('Failed on ' + where), { only: done.failed });
+    }
   } finally {
     cloudBusy = false;
   }
@@ -4870,7 +4878,7 @@ async function uploadTitleTo(titleId, target, onProgress) {
  * when that destination cannot be used. */
 async function prepareBackup(dest, cfg) {
   const targets = cfg.backup_targets || {};
-  if (dest === 'local') return (id, p) => uploadTitleTo(id, 'local', p);
+  if (dest === 'local') return (id, p, only) => uploadTitleTo(id, 'local', p, only);
   if (dest === 'usb') {
     /* Without the drive, the PS5 would create the folder on internal storage
      * and report success. */
@@ -4880,15 +4888,15 @@ async function prepareBackup(dest, cfg) {
     const d = await (await fetch('/api/usb_list')).json();
     if (!(d.usb || []).map(Number).includes(Number(port[1])))
       throw new Error('No USB drive at /mnt/usb' + port[1] + '. Plug one in or change the USB folder in Settings');
-    return (id, p) => uploadTitleTo(id, 'usb', p);
+    return (id, p, only) => uploadTitleTo(id, 'usb', p, only);
   }
   const ftp = hasFtpServer(cfg);
   const drive = ((targets.google_drive && targets.google_drive.enabled) || cfg.provider === 'google_drive')
     && ((cfg.google_drive || {}).mode || 'browser') === 'browser';
   if (!ftp && !drive) throw new Error('Add an FTP server or Google Drive in Settings first');
-  return async (id, p) => {
-    if (drive) await googleDriveBackup('/api/cloud/package_title?id=' + encodeURIComponent(id), id + '_all_enc.zip', 'all saves in ' + id);
-    if (ftp) await uploadTitleTo(id, 'ftp', p);
+  return async (id, p, only) => {
+    if (drive && !only) await googleDriveBackup('/api/cloud/package_title?id=' + encodeURIComponent(id), id + '_all_enc.zip', 'all saves in ' + id);
+    if (ftp) await uploadTitleTo(id, 'ftp', p, only);
   };
 }
 
@@ -4897,35 +4905,44 @@ async function prepareBackup(dest, cfg) {
 let backupQueue = [];
 let ps5Job = null; /* what the PS5 itself reports, e.g. an automatic backup */
 let queuePoll = 0;
+let pendingBackups = []; /* automatic backups the PS5 still has to repeat */
 
 const QUEUE_STATES = { waiting: 'Waiting', running: 'Running', done: 'Done', failed: 'Failed' };
 
-function queueRowHtml(title, detail, state, fraction) {
+function queueRowHtml(title, detail, state, fraction, extra) {
   const pct = Math.round(Math.min(1, Math.max(0, fraction)) * 100);
   return '<div class="queue-row ' + state + '"><div class="queue-head"><strong>' + esc(title) + '</strong><span>'
     + QUEUE_STATES[state] + ' · ' + pct + '%</span></div>'
     + '<div class="queue-track" role="progressbar" aria-label="' + esc(title) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">'
-    + '<div style="width:' + pct + '%"></div></div><small>' + esc(detail) + '</small></div>';
+    + '<div style="width:' + pct + '%"></div></div><small>' + esc(detail) + '</small>' + (extra || '') + '</div>';
 }
 
 function renderQueue() {
   if (tab !== 'queue') return;
   const c = $('ct');
   c.className = 'ct';
-  const mine = backupQueue.map(q => queueRowHtml(q.name, BACKUP_NAMES[q.dest] + (q.note ? ': ' + q.note : ''), q.state, q.fraction)).join('');
+  const mine = backupQueue.map((q, i) => queueRowHtml(q.name, BACKUP_NAMES[q.dest] + (q.note ? ': ' + q.note : ''), q.state, q.fraction,
+    q.state === 'failed' && !bulkRunning ? '<button type="button" class="btn" data-retry="' + i + '" aria-label="Retry ' + esc(q.name) + ', ' + BACKUP_NAMES[q.dest] + '">Retry</button>' : '')).join('');
+  const later = pendingBackups.map(id => queueRowHtml(gameName(id), 'Automatic backup failed. The PS5 tries it again about every 5 minutes.', 'waiting', 0)).join('');
+  const failedItems = backupQueue.filter(q => q.state === 'failed');
   const other = !bulkRunning && ps5Job && ps5Job.running
     ? queueRowHtml(ps5Job.active || 'Backup', 'Started by the PS5 or another browser', 'running', (ps5Job.progress || 0) / 100) : '';
   const finished = backupQueue.some(q => q.state === 'done' || q.state === 'failed');
   c.innerHTML = '<div class="queue-page">'
-    + (finished && !bulkRunning ? '<div class="cat-actions"><button type="button" class="btn" onclick="backupQueue = []; renderQueue()">Clear list</button></div>' : '')
-    + (other + mine || '<p class="help">Nothing is being backed up.</p>')
+    + (finished && !bulkRunning ? '<div class="cat-actions">'
+      + (failedItems.length ? '<button type="button" class="btn grn" id="retryAll">Retry all failed</button> ' : '')
+      + '<button type="button" class="btn" onclick="backupQueue = []; renderQueue()">Clear list</button></div>' : '')
+    + (other + mine + later || '<p class="help">Nothing is being backed up.</p>')
     + (bulkRunning ? '<p class="help">Keep this page open until the queue finishes.</p>' : '') + '</div>';
+  if ($('retryAll')) $('retryAll').onclick = () => retryBackups(failedItems);
+  c.querySelectorAll('[data-retry]').forEach(b => { b.onclick = () => retryBackups([backupQueue[Number(b.dataset.retry)]]); });
 }
 
 async function pollQueue() {
   clearTimeout(queuePoll);
   if (tab !== 'queue') return;
   try { ps5Job = await (await fetch('/api/cloud/status')).json(); } catch (e) { ps5Job = null; }
+  try { pendingBackups = (await (await fetch('/api/cloud/pending')).json()).pending || []; } catch (e) { pendingBackups = []; }
   renderQueue();
   queuePoll = setTimeout(pollQueue, 2000);
 }
@@ -4966,7 +4983,7 @@ async function bulkBackup(dest) {
         step(0);
         log(BACKUP_NAMES[d] + ': ' + id + '...');
         try { await run(id, step); ok++; item.state = 'done'; item.fraction = 1; }
-        catch (e) { failed++; item.state = 'failed'; item.note = e.message; log(BACKUP_NAMES[d] + ' failed for ' + id + ': ' + e.message, 'err'); }
+        catch (e) { failed++; item.state = 'failed'; item.note = e.message; item.only = e.only || ''; log(BACKUP_NAMES[d] + ' failed for ' + id + ': ' + e.message, 'err'); }
         done++;
         renderQueue();
       }
@@ -4984,6 +5001,53 @@ async function bulkBackup(dest) {
     updateBulkBar();
     renderTB();
     renderCt();
+  }
+}
+
+/* Repeats failed queue entries, sending only to the destinations that failed. */
+async function retryBackups(items) {
+  if (bsy || bulkRunning || cloudBusy || !items.length) return;
+  bulkRunning = true;
+  bsy = true;
+  updateBulkBar();
+  items.forEach(item => { item.state = 'waiting'; item.fraction = 0; item.note = ''; });
+  renderQueue();
+  let failed = 0;
+  try {
+    await unmountIfNeeded();
+    const cfg = await loadCloudConfigForAction();
+    for (let n = 0; n < items.length; n++) {
+      const item = items[n];
+      const step = part => {
+        item.fraction = part;
+        showJob('Retrying', item.name, (n + part) / items.length);
+        renderQueue();
+      };
+      item.state = 'running';
+      step(0);
+      try {
+        await (await prepareBackup(item.dest, cfg))(item.id, step, item.only);
+        item.state = 'done';
+        item.fraction = 1;
+        log(BACKUP_NAMES[item.dest] + ' retry worked for ' + item.id, 'ok');
+      } catch (e) {
+        failed++;
+        item.state = 'failed';
+        item.note = e.message;
+        item.only = e.only || item.only;
+        log(BACKUP_NAMES[item.dest] + ' retry failed for ' + item.id + ': ' + e.message, 'err');
+      }
+      renderQueue();
+    }
+    showJob(failed ? 'Retry finished with problems' : 'Retry complete', failed ? failed + ' still failing' : items.length + ' backup(s) done', 1, failed ? 'err' : 'ok');
+  } catch (e) {
+    log('Retry failed: ' + e.message, 'err');
+  } finally {
+    bulkRunning = false;
+    bsy = false;
+    updateBulkBar();
+    renderTB();
+    renderQueue();
   }
 }
 

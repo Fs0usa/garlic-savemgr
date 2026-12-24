@@ -357,6 +357,7 @@
      char active[128];
      char last_error[256];
      char last_remote[512];
+     char failed[1024];   /* destinations that failed in the last job, one per line */
  } cloud_state_t;
 
  static cloud_state_t g_cloud_state = {0};
@@ -952,6 +953,7 @@ static void cloud_read_ftp_list(const char *json, cloud_config_t *cfg) {
      g_cloud_state.progress = 0;
      g_cloud_state.last_ok = 0;
      g_cloud_state.last_error[0] = 0;
+     g_cloud_state.failed[0] = 0;
      snprintf(g_cloud_state.active, sizeof(g_cloud_state.active), "%s", active ? active : "Cloud upload");
      pthread_mutex_unlock(&g_cloud_mtx);return 0;
  }
@@ -3231,6 +3233,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      char title_id[32];
     char user_id[16];
      char target[8];     /* "" = every destination ticked in Settings */
+     char only[1024];    /* "" = no filter; else destination ids, one per line */
 } cloud_job_args_t;
 
  static int cloud_start_job(cloud_job_args_t *job, char *err, size_t err_sz);
@@ -3872,6 +3875,46 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return count;
  }
 
+/* ── Retries ────────────────────────────────────────────────────
+ * Each destination gets several attempts. An automatic backup that still fails
+ * is remembered in CLOUD_PENDING_DIR/<title> and tried again later. */
+#define CLOUD_PENDING_DIR "/data/garlic/pending"
+#define PM_ATTEMPTS 3
+#ifndef PM_RETRY_DELAY
+#define PM_RETRY_DELAY 5      /* seconds; the second wait is twice as long */
+#endif
+#ifndef PM_PENDING_DELAY
+#define PM_PENDING_DELAY 300
+#endif
+
+/* An automatic backup that could not start while another job was running. */
+static atomic_uint g_missed_count;
+
+static int cloud_list_has(const char *list, const char *id) {
+    size_t n = strlen(id);
+    for (const char *p = list; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL)
+        if (!strncmp(p, id, n) && (p[n] == '\n' || !p[n])) return 1;
+    return 0;
+}
+
+static void cloud_list_add(char *list, size_t cap, const char *id) {
+    size_t used = strlen(list);
+    snprintf(list + used, cap - used, "%s%s", used ? "\n" : "", id);
+}
+
+/* what = destination ids, "*" for all of them, or "" to forget the title. */
+static void cloud_pending_save(const char *title_id, const char *what) {
+    char path[MAX_PATH_LEN];
+    snprintf(path, sizeof(path), CLOUD_PENDING_DIR "/%s", title_id);
+    if (!what[0]) { unlink(path); return; }
+    mkdir("/data/garlic", 0777);
+    mkdir(CLOUD_PENDING_DIR, 0777);
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, what, strlen(what)) != (ssize_t)strlen(what))
+        logprintf("[PManager] Could not remember the failed backup of %s\n", title_id);
+    if (fd >= 0) close(fd);
+}
+
  static int auto_trigger_title(const char *title_id, const cloud_config_t *cfg) {
      if(garlic_lifecycle_stopping())return -1;
      char err[256] = {0};
@@ -3887,6 +3930,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          if (cloud_start_job(job, err, sizeof(err)) < 0) {
              free(job);
              auto_set_result(title_id, "Auto backup failed: %s", err);
+             atomic_fetch_add(&g_missed_count, 1);
+             cloud_pending_save(title_id, "*");
              return -1;
          }
          auto_set_result(title_id, "Auto backup started");
@@ -3895,6 +3940,48 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      auto_set_result(title_id, "Auto backup skipped: no enabled backup targets");
      return 0;
  }
+
+static time_t g_pending_checked;
+
+/* Starts the longest-waiting failed backup, unless its game is running. */
+static void cloud_retry_pending(const char *running) {
+    if (time(NULL) - g_pending_checked < PM_PENDING_DELAY) return;
+    pthread_mutex_lock(&g_cloud_mtx);
+    int busy = g_cloud_state.running;
+    pthread_mutex_unlock(&g_cloud_mtx);
+    if (busy) return;
+    g_pending_checked = time(NULL);
+
+    char title[32] = {0};
+    time_t oldest = 0;
+    DIR *d = opendir(CLOUD_PENDING_DIR);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        char path[MAX_PATH_LEN];
+        struct stat st;
+        if (!auto_title_id_valid(ent->d_name) || !strcmp(ent->d_name, running)) continue;
+        snprintf(path, sizeof(path), CLOUD_PENDING_DIR "/%s", ent->d_name);
+        if (stat(path, &st) < 0 || (title[0] && st.st_mtime >= oldest)) continue;
+        snprintf(title, sizeof(title), "%s", ent->d_name);
+        oldest = st.st_mtime;
+    }
+    closedir(d);
+    if (!title[0]) return;
+
+    cloud_job_args_t *job = calloc(1, sizeof(*job));
+    if (!job) return;
+    job->is_title = 1;
+    job->auto_job = 1;
+    snprintf(job->title_id, sizeof(job->title_id), "%s", title);
+    char path[MAX_PATH_LEN], *what = NULL, err[128];
+    snprintf(path, sizeof(path), CLOUD_PENDING_DIR "/%s", title);
+    if (read_file_limited(path, &what, sizeof(job->only)) == 0 && what && strcmp(what, "*"))
+        snprintf(job->only, sizeof(job->only), "%s", what);
+    free(what);
+    logprintf("[PManager] Auto: retrying the failed backup of %s\n", title);
+    if (cloud_start_job(job, err, sizeof(err)) < 0) free(job);
+}
 
  static void auto_snapshot_title_locked(const char *title_id) {
      auto_snapshot_t *snap = auto_snapshot_for(title_id);
@@ -3990,6 +4077,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  last_app_id = 0;
                  auto_on_title_closed(closed, &cfg);
              }
+             cloud_retry_pending(has_running ? running : "");
              if(garlic_lifecycle_pause((unsigned)cfg.auto_backup.poll_seconds))break;
          } else {
              pthread_mutex_lock(&g_auto_mtx);
@@ -4016,8 +4104,20 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      pthread_attr_destroy(&attr);
  }
 
+/* Returns non-zero when there will be no further attempt. */
+static int cloud_retry_wait(int attempt, const char *where) {
+    if (attempt >= PM_ATTEMPTS) return 1;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%.60s failed, attempt %d of %d soon", where, attempt + 1, PM_ATTEMPTS);
+    logprintf("[PManager] %s\n", msg);
+    cloud_set_step(30, msg, NULL);
+    return garlic_lifecycle_pause((unsigned)(PM_RETRY_DELAY * attempt)) != 0;
+}
+
  static void *cloud_upload_thread(void *arg) {
      cloud_job_args_t *job = (cloud_job_args_t *)arg;
+     unsigned missed_before = atomic_load(&g_missed_count);
+     char failed[1024] = {0};
      char err[256] = {0};
      char remote_dir[768] = {0};
      char remote_name[256] = {0};
@@ -4040,6 +4140,18 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          cfg.targets.usb.enabled = !strcmp(job->target, "usb");
          cfg.targets.ftp_enabled = !strcmp(job->target, "ftp");
          cfg.targets.drive_enabled = 0;
+     }
+     if (job->only[0]) {
+         cfg.targets.local.enabled &= cloud_list_has(job->only, "local");
+         cfg.targets.usb.enabled &= cloud_list_has(job->only, "usb");
+         int kept = 0;
+         for (int f = 0; f < cfg.ftp_count; f++) {
+             char id[512];
+             snprintf(id, sizeof(id), "ftp:%s:%d:%s", cfg.ftps[f].host, cfg.ftps[f].port, cfg.ftps[f].user);
+             if (cloud_list_has(job->only, id)) cfg.ftps[kept++] = cfg.ftps[f];
+         }
+         cfg.ftp_count = kept;
+         cfg.targets.ftp_enabled &= kept > 0;
      }
      char *iobuf = malloc(BUF_SIZE);
      if (!iobuf) {
@@ -4144,6 +4256,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      }
 
     int final_success_count = 0, final_target_count = 0;
+    snprintf(failed, sizeof(failed), "%s", job->only[0] ? job->only : "*");
     if (upload_files && upload_nfiles > 0 && !err[0]) {
         int success_count = 0, fail_count = 0, target_done = 0;
         int target_total = 0;
@@ -4156,13 +4269,15 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
         const char *target_user = job->is_title ? "all" : job->save.user_id;
         int drive_queue_enabled = job->auto_job && cfg.targets.drive_enabled &&
                                   cfg.auto_backup.queue_for_browser_drive &&
-                                  job->is_title && strcmp(cfg.drive.mode, "browser") == 0;
+                                  job->is_title && strcmp(cfg.drive.mode, "browser") == 0 &&
+                                  (!job->only[0] || cloud_list_has(job->only, "drive"));
 
         if (cfg.targets.local.enabled) target_total++;
         if (cfg.targets.usb.enabled) target_total++;
         if (cfg.targets.ftp_enabled) target_total += cfg.ftp_count;
         if (drive_queue_enabled) target_total++;
         final_target_count = target_total;
+        if (target_total <= 0) failed[0] = 0;
 
         if (target_total <= 0) {
             snprintf(err, sizeof(err), "No backup targets are enabled");
@@ -4175,13 +4290,21 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
             }
         }
 
+        failed[0] = stage_path[0] ? 0 : failed[0];
+
         if (stage_path[0] && cfg.targets.local.enabled) {
             target_err[0] = 0;
             target_done++;
-            int ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.local.path,
+            int ok;
+            for (int attempt = 1;; attempt++) {
+                target_err[0] = 0;
+                ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.local.path,
                                                   target_title, target_user, remote_name,
                                                   target_path, sizeof(target_path),
                                                   target_err, sizeof(target_err)) == 0;
+                if (ok || cloud_retry_wait(attempt, "Local backup")) break;
+            }
+            if (!ok) cloud_list_add(failed, sizeof(failed), "local");
             if (ok) {
                 success_count++;
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
@@ -4201,10 +4324,16 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
         if (stage_path[0] && cfg.targets.usb.enabled) {
             target_err[0] = 0;
             target_done++;
-            int ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.usb.path,
+            int ok;
+            for (int attempt = 1;; attempt++) {
+                target_err[0] = 0;
+                ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.usb.path,
                                                   target_title, target_user, remote_name,
                                                   target_path, sizeof(target_path),
                                                   target_err, sizeof(target_err)) == 0;
+                if (ok || cloud_retry_wait(attempt, "USB backup")) break;
+            }
+            if (!ok) cloud_list_add(failed, sizeof(failed), "usb");
             if (ok) {
                 success_count++;
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
@@ -4227,8 +4356,18 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
             cfg.ftp = cfg.ftps[f];
             cloud_remote_dir(&cfg, target_title, target_user, remote_dir, sizeof(remote_dir));
             snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
-            int ok = cloud_upload_zip_file(&cfg, remote_dir, remote_name, stage_path,
+            int ok;
+            for (int attempt = 1;; attempt++) {
+                target_err[0] = 0;
+                ok = cloud_upload_zip_file(&cfg, remote_dir, remote_name, stage_path,
                                            iobuf, target_err, sizeof(target_err)) == 0;
+                if (ok || cloud_retry_wait(attempt, cfg.ftp.host)) break;
+            }
+            if (!ok) {
+                char id[512];
+                snprintf(id, sizeof(id), "ftp:%s:%d:%s", cfg.ftp.host, cfg.ftp.port, cfg.ftp.user);
+                cloud_list_add(failed, sizeof(failed), id);
+            }
             if (ok) {
                 success_count++;
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
@@ -4247,7 +4386,13 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
         if (stage_path[0] && drive_queue_enabled) {
             target_err[0] = 0;
             target_done++;
-            int ok = cloud_queue_staged_zip(stage_path, remote_name, target_err, sizeof(target_err)) == 0;
+            int ok;
+            for (int attempt = 1;; attempt++) {
+                target_err[0] = 0;
+                ok = cloud_queue_staged_zip(stage_path, remote_name, target_err, sizeof(target_err)) == 0;
+                if (ok || cloud_retry_wait(attempt, "Drive queue")) break;
+            }
+            if (!ok) cloud_list_add(failed, sizeof(failed), "drive");
             if (ok) {
                 success_count++;
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
@@ -4285,6 +4430,15 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          cloud_free_title_files(names, allocs, nfiles, nallocs, zfiles);
      if (decrypted_auto && stage_root[0]) delete_recursive(stage_root);
      free(iobuf);
+
+     /* A title with no saves left has nothing to retry. */
+     if (strstr(err, "No system saves found")) failed[0] = 0;
+     pthread_mutex_lock(&g_cloud_mtx);
+     snprintf(g_cloud_state.failed, sizeof(g_cloud_state.failed), "%s", strcmp(failed, "*") ? failed : "");
+     pthread_mutex_unlock(&g_cloud_mtx);
+     if (job->auto_job && job->is_title &&
+         (failed[0] || atomic_load(&g_missed_count) == missed_before))
+         cloud_pending_save(job->title_id, failed);
 
      if (ret == 0) {
          logprintf("[PManager] Cloud upload complete: %s\n", remote_full);
@@ -4940,7 +5094,9 @@ static void home_send_payloads(int sock) {
      json_escape(st.last_remote, last_path, sizeof(last_path));
      json_escape(cfg_err, cfg_err_esc, sizeof(cfg_err_esc));
 
-     char json[3072];
+     char failed_esc[2048];
+     json_escape(st.failed, failed_esc, sizeof(failed_esc));
+     char json[8192];
      snprintf(json, sizeof(json),
          "{\"config_ok\":%s,\"enabled\":%s,\"provider\":\"%s\",\"drive_mode\":\"%s\","
          "\"host\":\"%s\",\"port\":%d,"
@@ -4948,7 +5104,7 @@ static void home_send_payloads(int sock) {
          "\"direct_drive_supported\":false,"
          "\"running\":%s,\"progress\":%d,\"active\":\"%s\","
          "\"last_ok\":%s,\"last_error\":\"%s\",\"last_remote\":\"%s\","
-         "\"config_error\":\"%s\"}",
+         "\"config_error\":\"%s\",\"failed\":\"%s\"}",
          cfg_ok ? "true" : "false",
          (cfg_ok && cfg.enabled) ? "true" : "false",
          provider,
@@ -4964,9 +5120,24 @@ static void home_send_payloads(int sock) {
          st.last_ok ? "true" : "false",
          last_err,
          last_path,
-         cfg_err_esc);
+         cfg_err_esc,
+         failed_esc);
      http_json(sock, json);
  }
+
+static void cloud_send_pending(int sock) {
+    char json[4096] = "{\"pending\":[";
+    size_t n = strlen(json);
+    DIR *d = opendir(CLOUD_PENDING_DIR);
+    struct dirent *ent;
+    int count = 0;
+    while (d && (ent = readdir(d)) && n + 32 < sizeof(json))
+        if (strlen(ent->d_name) == 9 && strspn(ent->d_name, "ACPSU0123456789") == 9)
+            n += (size_t)snprintf(json + n, sizeof(json) - n, "%s\"%s\"", count++ ? "," : "", ent->d_name);
+    if (d) closedir(d);
+    snprintf(json + n, sizeof(json) - n, "]}");
+    http_json(sock, json);
+}
 
  static void cloud_send_test_ftp(int sock) {
      cloud_config_t cfg;
@@ -5155,6 +5326,9 @@ static void home_send_payloads(int sock) {
         http_json(sock, "{\"error\":\"Unknown backup destination\"}");
         return;
     }
+
+    const char *only = strstr(url, "&only=");
+    if (only) url_param_decode(only + 6, job->only, sizeof(job->only));
 
      char err[256] = {0};
      if (cloud_start_job(job, err, sizeof(err)) < 0) {
@@ -5470,6 +5644,12 @@ static void home_send_payloads(int sock) {
 
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload", 17) == 0) {
          cloud_begin_upload_save(sock, url);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/cloud/pending") == 0) {
+         cloud_send_pending(sock);
          close(sock);
          return NULL;
      }

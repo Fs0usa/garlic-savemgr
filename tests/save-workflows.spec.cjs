@@ -632,3 +632,16 @@ test('configured FTP servers are collapsed to their host and open on click', asy
   await page.locator('#addFtp').click();
   await expect(page.locator('.f-host').nth(2)).toBeVisible();
 });
+
+test('A failed backup can be retried for just the destination that failed', async ({ page }) => {
+  const calls = [];
+  await openBackups(page, [0], calls);
+  await page.route('**/api/cloud/status', route => json(route, { running: false, last_ok: true, failed: calls.length < 2 ? 'local' : '' }));
+  await page.route('**/api/cloud/upload_title*', route => { calls.push(new URL(route.request().url()).searchParams.get('only')); return json(route, { ok: true }); });
+  await page.locator('#bkLocal').click();
+  await page.locator('nav .tab[data-tab="queue"]').click();
+  await expect(page.locator('.queue-row.failed')).toHaveCount(1);
+  await page.getByRole('button', { name: 'Retry all failed' }).click();
+  await expect(page.locator('.queue-row.failed')).toHaveCount(0);
+  await expect.poll(() => calls).toEqual([null, null, 'local']);
+});
