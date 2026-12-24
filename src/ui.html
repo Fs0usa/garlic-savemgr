@@ -1438,16 +1438,24 @@ async function loadBackups(refresh) {
 }
 
 function placeName(id) {
-  if (id === 'local') return 'PS5 folder';
+  if (id === 'local') return 'Local';
   if (id === 'usb') return 'USB';
-  return id.startsWith('ftp:') ? 'FTP ' + id.split(':')[1] : id;
+  return id.startsWith('ftp:') ? 'Cloud' : 'Drive';
 }
 
+/* One short tag per kind; the servers behind "Cloud" are in its tooltip. */
 function backupTagsHtml(titleId) {
   if (!backups.places.length) return '';
-  const tags = backups.places.filter(p => p.titles.includes(titleId)).map(p =>
-    '<span class="bk-tag' + (p.reachable ? '' : ' stale') + '" title="' + (p.reachable ? 'Backed up here' : 'Last known: this destination cannot be reached now') + '">'
-    + esc(placeName(p.id)) + '</span>').join('');
+  const kinds = new Map();
+  backups.places.filter(p => p.titles.includes(titleId)).forEach(p => {
+    const kind = kinds.get(placeName(p.id)) || { reachable: false, hosts: [] };
+    kind.reachable = kind.reachable || p.reachable;
+    if (p.id.startsWith('ftp:')) kind.hosts.push(p.id.split(':')[1]);
+    kinds.set(placeName(p.id), kind);
+  });
+  const tags = [...kinds].map(([name, kind]) =>
+    '<span class="bk-tag' + (kind.reachable ? '' : ' stale') + '" title="' + esc((kind.hosts.length ? kind.hosts.join(', ') + '. ' : '')
+      + (kind.reachable ? 'Backed up here' : 'Last known: cannot be reached now')) + '">' + name + '</span>').join('');
   return '<div class="bk-tags">' + (tags || (backups.checked_at ? '<span class="bk-tag none">Not backed up</span>' : '')) + '</div>';
 }
 
@@ -4950,6 +4958,8 @@ async function uploadBlobToDrive(blob, filename, cfg) {
   });
   let result = {};
   try { result = JSON.parse(xhr.responseText || '{}'); } catch(e) {}
+  const title = /^[A-Z]{4}\d{5}/.exec(filename);
+  if (title) fetch('/api/backups/drive?id=' + title[0], { method: 'POST' }).then(() => loadBackups()).catch(() => {});
   return result;
 }
 

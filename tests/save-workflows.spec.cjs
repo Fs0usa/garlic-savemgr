@@ -667,10 +667,14 @@ test('Games show where they are backed up', async ({ page }) => {
   await openBackups(page, [], []);
   await page.route('**/api/backups*', route => json(route, { checking: false, checked_at: 1, places: [
     { id: 'ftp:nas:21:me', reachable: true, titles: ['PPSA00001'] },
+    { id: 'ftp:second:21:me', reachable: true, titles: ['PPSA00001'] },
+    { id: 'drive', reachable: true, titles: ['PPSA00001'] },
     { id: 'usb', reachable: false, titles: ['PPSA00001'] },
   ] }));
   await page.evaluate(() => { tab = 'browse'; return loadBackups(); });
-  await expect(page.locator('.bk-tag', { hasText: 'FTP nas' })).toHaveCount(1);
+  await expect(page.locator('.bk-tag', { hasText: 'Cloud' })).toHaveCount(1);
+  await expect(page.locator('.bk-tag', { hasText: 'Cloud' })).toHaveAttribute('title', /nas, second/);
+  await expect(page.locator('.bk-tag', { hasText: 'Drive' })).toHaveCount(1);
   await expect(page.locator('.bk-tag.stale')).toHaveText('USB');
   await expect(page.locator('.bk-tag.none')).toHaveText('Not backed up');
 });

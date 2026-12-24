@@ -4279,13 +4279,6 @@ static char *bk_ftp_list(ftp_client_t *ftp) {
     return names;
 }
 
-static const char *bk_next_name(char **cursor) {
-    char *line = strtok_r(NULL, "\r\n", cursor);
-    if (!line) return NULL;
-    char *slash = strrchr(line, '/');
-    return slash ? slash + 1 : line;
-}
-
 static int bk_scan_ftp(const cloud_ftp_config_t *cfg, bk_place_t *found) {
     ftp_client_t ftp;
     char err[256];
@@ -4347,6 +4340,8 @@ static void *bk_check_thread(void *arg) {
             }
         }
         pthread_mutex_lock(&g_bk_mtx);
+        bk_place_t *drive = count ? bk_find("drive", 0) : NULL;
+        if (drive && cfg.targets.drive_enabled && count < BK_MAX_PLACES) found[count++] = *drive;
         if (count) {
             /* unreachable destinations keep what was last known */
             for (int i = 0; i < count; i++) {
@@ -6163,6 +6158,13 @@ static void cloud_send_pending(int sock) {
          return NULL;
      }
 
+     if (strcmp(method, "POST") == 0 && strncmp(url, "/api/backups/drive?id=", 22) == 0) {
+         /* The browser reports a finished Google Drive upload. */
+         if (bk_title_ok(url + 22)) bk_mark("drive", url + 22);
+         http_json(sock, "{\"ok\":true}");
+         close(sock);
+         return NULL;
+     }
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/backups", 12) == 0) {
          bk_send(sock, url);
          close(sock);

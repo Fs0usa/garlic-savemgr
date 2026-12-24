@@ -180,7 +180,7 @@ class BackendTest(unittest.TestCase):
         self.servers.append(server)
         return server
 
-    def configure(self, *servers, auto=False, enabled=True, password="secret"):
+    def configure(self, *servers, auto=False, enabled=True, password="secret", drive=False):
         config = {
             "enabled": enabled,
             "provider": "ftp",
@@ -188,7 +188,7 @@ class BackendTest(unittest.TestCase):
                              "pass": password, "remote_path": "/backups"}
                             for i, s in enumerate(servers)],
             "backup_targets": {"local": {"enabled": False}, "usb": {"enabled": False},
-                               "ftp": {"enabled": bool(servers)}},
+                               "ftp": {"enabled": bool(servers)}, "google_drive": {"enabled": drive}},
             "auto_backup": {"enabled": auto, "poll_seconds": 1, "settle_seconds": 1},
         }
         self.assertNotIn("error", api("/api/settings/cloud", config))
@@ -370,6 +370,11 @@ class BackendTest(unittest.TestCase):
         self.start()
         self.assertIn(TITLE, api("/api/backups")["places"][-1]["titles"])
         self.assertEqual(self.places(refresh=True)["ftp"], ([TITLE], False))
+
+    def test_drive_uploads_stay_tagged_as_cloud(self):
+        self.configure(self.ftp(), drive=True)
+        api("/api/backups/drive?id=" + TITLE, {})
+        self.assertEqual(self.places(refresh=True)["drive"][0], [TITLE])
 
     # ── linking Google Drive ────────────────────────────────────
 
