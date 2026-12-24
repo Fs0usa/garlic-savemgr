@@ -505,6 +505,37 @@ class BackendTest(unittest.TestCase):
         self.assertIn("save-here", job["last_error"])
         self.assertFalse(os.path.exists("/mnt/usb0/garlic-backups"))
 
+    # ── all destinations at once ────────────────────────────────
+
+    def test_one_job_packages_once_and_uploads_to_every_destination_together(self):
+        put("/mnt/usb0/save-here", b"")
+        servers = [self.ftp(delay=2.0), self.ftp(delay=2.0)]
+        self.configure(*servers)
+        started = time.time()
+        self.assertEqual(api(f"/api/cloud/upload_title?id={TITLE}&target=ftp%2Cusb%2Clocal"), {"ok": True})
+        wait_for(lambda: not self.job()["running"], "the backup job")
+        self.assertLess(time.time() - started, 3.8, "the two slow servers were served one after the other")
+        self.assertEqual(self.job()["failed"], "")
+        for server in servers:
+            self.assertEqual(self.stored(server), self.expected)
+        for folder in ("/data/garlic/backups", "/mnt/usb0/garlic-backups"):
+            self.assertEqual(len(os.listdir(f"{folder}/{TITLE}/all")), 1, folder)
+        self.assertEqual(str(call("/api/log")).count("Packaging 2 file(s)"), 1)
+
+    def test_one_failing_destination_does_not_stop_the_others(self):
+        broken, good = self.ftp(fail=True), self.ftp()
+        self.configure(broken, good)
+        self.assertEqual(api(f"/api/cloud/upload_title?id={TITLE}&target=ftp%2Clocal"), {"ok": True})
+        wait_for(lambda: not self.job()["running"], "the backup job")
+        self.assertIn(f":{broken.port}:", self.job()["failed"])
+        self.assertNotIn(f":{good.port}:", self.job()["failed"])
+        self.assertNotIn("local", self.job()["failed"])
+        self.assertEqual(self.stored(good), self.expected)
+
+    def test_unknown_destination_in_a_list_is_refused(self):
+        self.configure()
+        self.assertIn("error", api(f"/api/cloud/upload_title?id={TITLE}&target=local%2Ceverything"))
+
     # ── what every browser sees ─────────────────────────────────
 
     def post(self, path, body, headers={"X-PManager-Request": "1"}):

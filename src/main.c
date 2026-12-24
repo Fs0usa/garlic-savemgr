@@ -1058,13 +1058,17 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      addr.sin_port = htons((uint16_t)port);
      addr.sin_addr.s_addr = inet_addr(host);
      if (addr.sin_addr.s_addr == INADDR_NONE) {
+         static pthread_mutex_t resolve_mtx = PTHREAD_MUTEX_INITIALIZER;
+         pthread_mutex_lock(&resolve_mtx);
          struct hostent *he = gethostbyname(host);
          if (!he || !he->h_addr_list || !he->h_addr_list[0]) {
+             pthread_mutex_unlock(&resolve_mtx);
              snprintf(err, err_sz, "Cannot resolve FTP host %s", host);
              close(fd);
              return -1;
          }
          memcpy(&addr.sin_addr, he->h_addr_list[0], sizeof(addr.sin_addr));
+         pthread_mutex_unlock(&resolve_mtx);
      }
 
      int flags = fcntl(fd, F_GETFL, 0);
@@ -3222,20 +3226,35 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      save_entry_t save;
      char title_id[32];
     char user_id[16];
-     char target[8];     /* "" = every destination ticked in Settings */
+     char target[24];    /* "" = every destination ticked in Settings; else "usb,local,ftp" */
      char only[1024];    /* "" = no filter; else destination ids, one per line */
 } cloud_job_args_t;
 
  static int cloud_start_job(cloud_job_args_t *job, char *err, size_t err_sz);
 
-/* Optional &target=ftp|usb|local. An unknown value is an error, so a bad
- * request never falls back to writing to every destination. */
+/* Optional &target= with one or more of ftp, usb and local, separated by commas.
+ * An unknown value is an error, so a bad request never falls back to writing to
+ * every destination. */
+static int target_has(const char *list, const char *name) {
+    size_t n = strlen(name);
+    for (const char *p = list; p && *p; p = strchr(p, ',')) {
+        if (*p == ',') p++;
+        if (!strncmp(p, name, n) && (p[n] == ',' || !p[n])) return 1;
+    }
+    return 0;
+}
+
 static int cloud_request_target(const char *url, char *out, size_t out_sz) {
     out[0] = 0;
     const char *p = strstr(url, "&target=");
     if (!p) return 0;
     url_param_decode(p + 8, out, out_sz);
-    return (!strcmp(out, "ftp") || !strcmp(out, "usb") || !strcmp(out, "local")) ? 0 : -1;
+    char copy[64], *save = NULL;
+    snprintf(copy, sizeof(copy), "%s", out);
+    int count = 0;
+    for (char *t = strtok_r(copy, ",", &save); t; t = strtok_r(NULL, ",", &save), count++)
+        if (strcmp(t, "ftp") && strcmp(t, "usb") && strcmp(t, "local")) return -1;
+    return count ? 0 : -1;
 }
 
  static int file_zip_write(void *ctx, const void *buf, size_t len) {
@@ -4575,6 +4594,50 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
     return there;
 }
 
+/* One destination of a job. Each runs in its own thread from the same ZIP. */
+typedef struct {
+    int ftp;                     /* 0 = copy to a folder */
+    const char *label, *id;      /* "USB backup"; the id used to retry */
+    const char *stage_path, *base_path, *title, *user, *name;
+    cloud_config_t *cfg;         /* FTP only: a copy with this server selected */
+    atomic_int *finished;
+    int total, ok, started;
+    pthread_t thread;
+    char id_buf[512], remote_dir[768], path[MAX_PATH_LEN], err[256];
+} upload_task_t;
+
+static void *upload_task(void *arg) {
+    upload_task_t *t = arg;
+    char *iobuf = t->ftp ? malloc(BUF_SIZE) : NULL;
+    const char *where = t->ftp ? t->cfg->ftp.host : t->label;
+    for (int attempt = 1;; attempt++) {
+        t->err[0] = 0;
+        errno = 0;
+        logprintf("[PManager] Upload of %s to %s (%s) started, attempt %d", t->title, t->ftp ? "FTP" : t->label,
+                  t->ftp ? t->cfg->ftp.host : t->base_path, attempt);
+        if (!t->ftp)
+            t->ok = cloud_copy_staged_zip_target(t->stage_path, t->base_path, t->title, t->user, t->name,
+                                                 t->path, sizeof(t->path), t->err, sizeof(t->err)) == 0;
+        else if (!iobuf)
+            snprintf(t->err, sizeof(t->err), "Out of memory");
+        else
+            t->ok = cloud_upload_zip_file(t->cfg, t->remote_dir, t->name, t->stage_path,
+                                          iobuf, t->err, sizeof(t->err)) == 0;
+        if (t->ok || cloud_retry_wait(attempt, where, t->title, t->err)) break;
+    }
+    free(iobuf);
+    int done = atomic_fetch_add(t->finished, 1) + 1;
+    char step[128];
+    if (t->ftp) snprintf(step, sizeof(step), "FTP backup to %.60s %s (%d/%d)", where, t->ok ? "done" : "failed", done, t->total);
+    else snprintf(step, sizeof(step), "%s %s (%d/%d)", t->label, t->ok ? "done" : "failed", done, t->total);
+    cloud_set_step(35 + (done * 60 / t->total), step, t->ftp ? t->remote_dir : t->path);
+    if (t->ok && t->ftp) logprintf("[PManager] Upload of %s to FTP %s done: %s/%s", t->title, where, t->remote_dir, t->name);
+    else if (t->ok) logprintf("[PManager] Upload of %s to %s done: %s", t->title, t->label, t->path);
+    else logprintf("[PManager] Upload of %s: %s: %s", t->title, step, t->err);
+    notify("PManager: %s", step);
+    return NULL;
+}
+
  static void *cloud_upload_thread(void *arg) {
      cloud_job_args_t *job = (cloud_job_args_t *)arg;
      unsigned missed_before = atomic_load(&g_missed_count);
@@ -4605,9 +4668,9 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
          return NULL;
      }
      if (job->target[0]) {
-         cfg.targets.local.enabled = !strcmp(job->target, "local");
-         cfg.targets.usb.enabled = !strcmp(job->target, "usb");
-         cfg.targets.ftp_enabled = !strcmp(job->target, "ftp");
+         cfg.targets.local.enabled = target_has(job->target, "local");
+         cfg.targets.usb.enabled = target_has(job->target, "usb");
+         cfg.targets.ftp_enabled = target_has(job->target, "ftp");
          cfg.targets.drive_enabled = 0;
      }
      if (job->only[0]) {
@@ -4748,7 +4811,6 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
     if (upload_files && upload_nfiles > 0 && !err[0]) {
         int success_count = 0, fail_count = 0, target_done = 0;
         int target_total = 0;
-        char target_path[MAX_PATH_LEN] = {0};
         char stage_path[MAX_PATH_LEN] = {0};
         char all_paths[1024] = {0};
         char target_err[256] = {0};
@@ -4832,114 +4894,86 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
             cloud_set_note(note);
         }
 
-        if (stage_path[0] && cfg.targets.local.enabled && !skip_local) {
-            target_err[0] = 0;
-            target_done++;
-            int ok;
-            for (int attempt = 1;; attempt++) {
-                logprintf("[PManager] Upload of %s to the PS5 folder (%s) started, attempt %d", target_title, cfg.targets.local.path, attempt);
-                target_err[0] = 0;
-                errno = 0;
-                ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.local.path,
-                                                  target_title, target_user, remote_name,
-                                                  target_path, sizeof(target_path),
-                                                  target_err, sizeof(target_err)) == 0;
-                if (ok || cloud_retry_wait(attempt, "Local backup", target_title, target_err)) break;
-            }
-            if (!ok) cloud_list_add(failed, sizeof(failed), "local");
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%slocal:%s", all_paths[0] ? "; " : "", target_path);
-                bk_mark("local", target_title);
-                logprintf("[PManager] Upload of %s to the PS5 folder done: %s", target_title, target_path);
-                us_record(key_local, fingerprint, target_path);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%slocal: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "Local backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg,
-                           ok ? target_path : remote_full);
-            notify("PManager: %s", step_msg);
+        upload_task_t *tasks = stage_path[0] ? calloc(2 + CLOUD_MAX_FTP, sizeof(*tasks)) : NULL;
+        int ntasks = 0;
+        atomic_int finished;
+        atomic_init(&finished, target_done);
+        if (stage_path[0] && !tasks) {
+            snprintf(err, sizeof(err), "Out of memory");
+            fail_count++;
         }
-
-        if (stage_path[0] && cfg.targets.usb.enabled && !skip_usb) {
-            target_err[0] = 0;
-            target_done++;
-            int ok;
-            for (int attempt = 1;; attempt++) {
-                logprintf("[PManager] Upload of %s to USB (%s) started, attempt %d", target_title, cfg.targets.usb.path, attempt);
-                target_err[0] = 0;
-                errno = 0;
-                ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.usb.path,
-                                                  target_title, target_user, remote_name,
-                                                  target_path, sizeof(target_path),
-                                                  target_err, sizeof(target_err)) == 0;
-                if (ok || cloud_retry_wait(attempt, "USB backup", target_title, target_err)) break;
-            }
-            if (!ok) cloud_list_add(failed, sizeof(failed), "usb");
-            if (ok) {
-                success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%susb:%s", all_paths[0] ? "; " : "", target_path);
-                bk_mark("usb", target_title);
-                logprintf("[PManager] Upload of %s to USB done: %s", target_title, target_path);
-                us_record(key_usb, fingerprint, target_path);
-            } else {
-                fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%susb: %s",
-                         err[0] ? "; " : "", target_err);
-            }
-            snprintf(step_msg, sizeof(step_msg), "USB backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg,
-                           ok ? target_path : remote_full);
-            notify("PManager: %s", step_msg);
+        if (tasks && cfg.targets.local.enabled && !skip_local) {
+            upload_task_t *t = &tasks[ntasks++];
+            t->label = "Local backup"; t->id = "local"; t->base_path = cfg.targets.local.path;
         }
-
-        for (int f = 0; stage_path[0] && cfg.targets.ftp_enabled && f < cfg.ftp_count; f++) {
+        if (tasks && cfg.targets.usb.enabled && !skip_usb) {
+            upload_task_t *t = &tasks[ntasks++];
+            t->label = "USB backup"; t->id = "usb"; t->base_path = cfg.targets.usb.path;
+        }
+        for (int f = 0; tasks && cfg.targets.ftp_enabled && f < cfg.ftp_count; f++) {
             if (skip_ftp[f]) continue;
-            target_err[0] = 0;
+            upload_task_t *t = &tasks[ntasks++];
+            t->ftp = 1; t->label = "FTP backup";
+            t->cfg = malloc(sizeof(*t->cfg));
+            if (!t->cfg) { ntasks--; fail_count++; snprintf(err, sizeof(err), "Out of memory"); continue; }
+            *t->cfg = cfg;
+            t->cfg->ftp = cfg.ftps[f];
+            snprintf(t->id_buf, sizeof(t->id_buf), "ftp:%s:%d:%s", cfg.ftps[f].host, cfg.ftps[f].port, cfg.ftps[f].user);
+            t->id = t->id_buf;
+            cloud_remote_dir(t->cfg, target_title, target_user, t->remote_dir, sizeof(t->remote_dir));
+        }
+        for (int k = 0; k < ntasks; k++) {
+            upload_task_t *t = &tasks[k];
+            t->stage_path = stage_path; t->title = target_title; t->user = target_user;
+            t->name = remote_name; t->finished = &finished; t->total = target_total;
+        }
+        if (ntasks > 1) cloud_set_step(35, "Uploading to all destinations", remote_full);
+        for (int k = 0; k < ntasks; k++) {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 1024 * 1024);
+            /* Two copies into one folder would write the same temporary file. */
+            if (k && !tasks[k].ftp && !tasks[k - 1].ftp && tasks[k - 1].started
+                && !strcmp(tasks[k].base_path, tasks[k - 1].base_path)) {
+                pthread_join(tasks[k - 1].thread, NULL);
+                tasks[k - 1].started = 0;
+            }
+            tasks[k].started = pthread_create(&tasks[k].thread, &attr, upload_task, &tasks[k]) == 0;
+            pthread_attr_destroy(&attr);
+            if (!tasks[k].started) upload_task(&tasks[k]);
+        }
+        for (int k = 0; k < ntasks; k++)
+            if (tasks[k].started) pthread_join(tasks[k].thread, NULL);
+        for (int k = 0; k < ntasks; k++) {
+            upload_task_t *t = &tasks[k];
             target_done++;
-            cfg.ftp = cfg.ftps[f];
-            cloud_remote_dir(&cfg, target_title, target_user, remote_dir, sizeof(remote_dir));
-            snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
-            int ok;
-            for (int attempt = 1;; attempt++) {
-                logprintf("[PManager] Upload of %s to FTP (%s) started, attempt %d", target_title, cfg.ftp.host, attempt);
-                target_err[0] = 0;
-                errno = 0;
-                ok = cloud_upload_zip_file(&cfg, remote_dir, remote_name, stage_path,
-                                           iobuf, target_err, sizeof(target_err)) == 0;
-                if (ok || cloud_retry_wait(attempt, cfg.ftp.host, target_title, target_err)) break;
-            }
-            if (!ok) {
-                char id[512];
-                snprintf(id, sizeof(id), "ftp:%s:%d:%s", cfg.ftp.host, cfg.ftp.port, cfg.ftp.user);
-                cloud_list_add(failed, sizeof(failed), id);
-            }
-            if (ok) {
+            const char *kind = t->ftp ? "ftp" : !strcmp(t->id, "usb") ? "usb" : "local";
+            char remote[1024];
+            if (t->ftp) snprintf(remote, sizeof(remote), "%s/%s", t->remote_dir, remote_name);
+            else snprintf(remote, sizeof(remote), "%s", t->path);
+            if (t->ok) {
                 success_count++;
-                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%sftp:%s%s", all_paths[0] ? "; " : "", cfg.ftp.host, remote_full);
-                char place[400];
-                snprintf(place, sizeof(place), "ftp:%s:%d:%s", cfg.ftp.host, cfg.ftp.port, cfg.ftp.user);
-                bk_mark(place, target_title);
-                logprintf("[PManager] Upload of %s to FTP %s done: %s", target_title, cfg.ftp.host, remote_full);
-                us_record(key_ftp[f], fingerprint, remote_full);
+                snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths), "%s%s:%s%s",
+                         all_paths[0] ? "; " : "", kind, t->ftp ? t->cfg->ftp.host : "", remote);
+                bk_mark(t->id, target_title);
+                const char *key = !t->ftp ? (!strcmp(kind, "usb") ? key_usb : key_local) : NULL;
+                for (int f = 0; t->ftp && f < cfg.ftp_count; f++) {
+                    char id[512];
+                    snprintf(id, sizeof(id), "ftp:%s:%d:%s", cfg.ftps[f].host, cfg.ftps[f].port, cfg.ftps[f].user);
+                    if (!strcmp(id, t->id) && !strcmp(cfg.ftps[f].remote_path, t->cfg->ftp.remote_path)) key = key_ftp[f];
+                }
+                if (key) us_record(key, fingerprint, remote);
+                snprintf(remote_full, sizeof(remote_full), "%s", remote);
             } else {
                 fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sftp %s: %s",
-                         err[0] ? "; " : "", cfg.ftp.host, target_err);
+                cloud_list_add(failed, sizeof(failed), t->id);
+                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%s%s%s%s: %s", err[0] ? "; " : "", kind,
+                         t->ftp ? " " : "", t->ftp ? t->cfg->ftp.host : "", t->err);
             }
-            snprintf(step_msg, sizeof(step_msg), "FTP backup to %.60s %s (%d/%d)",
-                     cfg.ftp.host, ok ? "done" : "failed", target_done, target_total);
-            cloud_set_step(35 + (target_done * 60 / target_total), step_msg, remote_full);
-            notify("PManager: %s", step_msg);
+            free(t->cfg);
         }
+        free(tasks);
+        target_done = atomic_load(&finished);
 
         if (stage_path[0] && drive_queue_enabled) {
             target_err[0] = 0;

@@ -511,8 +511,8 @@ test('Back up all sends every game to cloud, USB and PS5 folder', async ({ page 
   await expect(page.locator('.queue-row.done')).toHaveCount(6);
   await page.getByRole('button', { name: 'Clear list' }).click();
   await expect(page.locator('.queue-row')).toHaveCount(0);
-  expect(calls).toEqual(['ftp:PPSA00001', 'ftp:PPSA00002', 'usb:PPSA00001', 'usb:PPSA00002',
-    'local:PPSA00001', 'local:PPSA00002']);
+  /* one job per game, so its ZIP is built once */
+  expect(calls).toEqual(['ftp,usb,local:PPSA00001', 'ftp,usb,local:PPSA00002']);
 });
 
 test('ticking a game narrows the backup and its button labels', async ({ page }) => {

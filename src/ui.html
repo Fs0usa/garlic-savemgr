@@ -1490,7 +1490,7 @@ function updateBulkBar() {
   };
   $('bulkHint').textContent = n ? 'Acting on the ' + games + ' you ticked.' : 'Acting on all games. Tick games to narrow this down.';
   const scope = n ? games : 'All games';
-  label('bkAll', n ? 'Back up ' + games : 'Back up all', 'Cloud, then USB, then PS5 folder', off);
+  label('bkAll', n ? 'Back up ' + games : 'Back up all', 'Cloud, USB and PS5 folder at once', off);
   label('bkCloud', 'Start cloud backup', scope + ' · FTP / Drive', off);
   label('bkUsb', 'Start USB backup', scope + ' · ZIP', off);
   label('bkLocal', 'Back up locally', scope + ' · ZIP on PS5', off);
@@ -5465,10 +5465,13 @@ async function prepareBackup(dest, cfg) {
   const drive = ((targets.google_drive && targets.google_drive.enabled) || cfg.provider === 'google_drive')
     && ((cfg.google_drive || {}).mode || 'browser') === 'browser';
   if (!ftp && !drive) throw new Error('Add an FTP server or Google Drive in Settings first');
-  return async (id, p, only) => {
+  const run = async (id, p, only) => {
     if (drive && !only) await googleDriveBackup('/api/cloud/package_title?id=' + encodeURIComponent(id), id + '_all_enc.zip', 'all saves in ' + id);
     if (ftp) await uploadTitleTo(id, 'ftp', p, only);
   };
+  run.ftp = ftp;
+  run.drive = drive;
+  return run;
 }
 
 /* ── Queue page ────────────────────────────────────── */
@@ -5532,7 +5535,7 @@ function historyHtml() {
   if (!historyItems.length) return '';
   return '<div class="history-head"><h3>History</h3><button type="button" class="btn" id="clearHistory">Clear history</button></div>'
     + historyItems.slice().reverse().map(h => {
-      const where = h.target ? (BACKUP_NAMES[h.target] || (h.target === 'ftp' ? 'Cloud backup' : h.target)) : 'Backup';
+      const where = h.target ? h.target.split(',').map(t => BACKUP_NAMES[t === 'ftp' ? 'cloud' : t] || t).join(', ') : 'Backup';
       return '<div class="history-row ' + (h.ok ? 'ok' : 'bad') + '"><strong>' + esc(gameName(h.title)) + '</strong>'
         + '<span>' + esc(new Date(h.at * 1000).toLocaleString()) + '</span>'
         + '<small>' + esc((h.auto ? 'Automatic · ' : '') + where + ' · '
@@ -5625,33 +5628,63 @@ async function bulkBackup(dest, chosen) {
     let done = 0, failed = 0;
     log('Backup started: ' + titles.length + ' game(s) to ' + (runs.map(r => BACKUP_NAMES[r[0]]).join(', ') || 'no destination'));
     backupQueue = [];
-    for (const [d] of runs) for (const id of titles) backupQueue.push({ dest: d, id, name: gameName(id), state: 'waiting', fraction: 0, note: '' });
-    for (const [d, run] of runs) {
-      let ok = 0;
-      for (let n = 0; n < titles.length; n++) {
-        const id = titles[n];
-        const msg = 'Game ' + (n + 1) + ' of ' + titles.length + ': ' + gameName(id);
-        const item = backupQueue[done];
-        item.state = 'running';
-        const step = part => {
-          item.fraction = part;
-          showJob(BACKUP_NAMES[d], msg, (done + part) / total);
-          renderQueue();
-        };
-        step(0);
-        const label = '[' + (done + 1) + '/' + total + '] ' + BACKUP_NAMES[d] + ': ' + gameName(id) + ' (' + id + ')';
-        const started = Date.now();
-        log(label + ' upload started');
-        try {
-          jobNote = ''; await run(id, step); ok++; item.state = 'done'; item.fraction = 1; item.note = jobNote;
-          log(label + ' done in ' + Math.round((Date.now() - started) / 1000) + ' s' + (jobNote ? '. ' + jobNote : ''), 'ok');
-        }
-        catch (e) { failed++; item.state = 'failed'; item.note = e.message; item.only = e.only || ''; log(BACKUP_NAMES[d] + ' failed for ' + id + ': ' + e.message, 'err'); }
-        done++;
+    for (const id of titles) for (const [d] of runs) backupQueue.push({ dest: d, id, name: gameName(id), state: 'waiting', fraction: 0, note: '' });
+    const ok = {};
+    const cloud = (runs.find(r => r[0] === 'cloud') || [])[1];
+    /* The PS5 packages a game once and sends it to these at the same time. */
+    const targets = runs.map(([d]) => d === 'cloud' ? (cloud.ftp ? 'ftp' : '') : d).filter(Boolean);
+    for (let n = 0; n < titles.length && runs.length; n++) {
+      const id = titles[n];
+      const items = backupQueue.slice(done, done + runs.length);
+      const msg = 'Game ' + (n + 1) + ' of ' + titles.length + ': ' + gameName(id);
+      const step = part => {
+        items.forEach(item => { if (item.state === 'running') item.fraction = part; });
+        showJob('Backing up', msg, (done + part * runs.length) / total);
         renderQueue();
+      };
+      items.forEach(item => { item.state = 'running'; item.note = ''; item.only = ''; });
+      step(0);
+      const names = items.map(item => BACKUP_NAMES[item.dest]).join(', ');
+      const label = '[' + (n + 1) + '/' + titles.length + '] ' + gameName(id) + ' (' + id + ') to ' + names;
+      const started = Date.now();
+      log(label + ': upload started');
+      const errors = {};
+      jobNote = '';
+      if (targets.length) {
+        try { await uploadTitleTo(id, targets.join(','), step); }
+        catch (e) {
+          const ids = (e.only || '').split('\n').filter(Boolean);
+          items.forEach(item => {
+            const mine = ids.filter(x => item.dest === 'cloud' ? x.startsWith('ftp:') : x === item.dest);
+            /* Without a list the whole job failed. */
+            if (!ids.length || mine.length) { errors[item.dest] = e.message; item.only = mine.join('\n'); }
+          });
+          if (cloud && !cloud.ftp) delete errors.cloud;
+        }
       }
-      log(BACKUP_NAMES[d] + ' finished: ' + ok + '/' + titles.length + ' game(s)', ok === titles.length ? 'ok' : 'err');
+      const note = jobNote;
+      if (cloud && cloud.drive) {
+        try { await googleDriveBackup('/api/cloud/package_title?id=' + encodeURIComponent(id), id + '_all_enc.zip', 'all saves in ' + id); }
+        catch (e) { errors.cloud = e.message; }
+      }
+      items.forEach(item => {
+        if (errors[item.dest]) {
+          failed++;
+          item.state = 'failed';
+          item.note = errors[item.dest];
+          log(BACKUP_NAMES[item.dest] + ' failed for ' + id + ': ' + errors[item.dest], 'err');
+        } else {
+          ok[item.dest] = (ok[item.dest] || 0) + 1;
+          item.state = 'done';
+          item.fraction = 1;
+          item.note = note;
+        }
+      });
+      log(label + ': finished in ' + Math.round((Date.now() - started) / 1000) + ' s' + (note ? '. ' + note : ''), Object.keys(errors).length ? 'warn' : 'ok');
+      done += runs.length;
+      renderQueue();
     }
+    for (const [d] of runs) log(BACKUP_NAMES[d] + ' finished: ' + (ok[d] || 0) + '/' + titles.length + ' game(s)', ok[d] === titles.length ? 'ok' : 'err');
     outcome = { failed, total };
     const problems = (failed ? failed + ' failed. ' : '') + (skipped.length ? 'Skipped: ' + skipped.map(d => BACKUP_NAMES[d]).join(', ') + '. ' : '');
     showJob(problems ? 'Backup finished with problems' : 'Backup complete',
