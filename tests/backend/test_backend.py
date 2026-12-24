@@ -317,6 +317,89 @@ class BackendTest(unittest.TestCase):
         wait_for(lambda: server.files and not self.pending(), "the attempt after restarting")
         self.assertEqual(self.stored(server), self.expected)
 
+    # ── linking Google Drive ────────────────────────────────────
+
+    def google(self, answers):
+        """A fake Google. answers: {path suffix: [(status, body), ...]}; the last one repeats."""
+        seen = []
+        server = socket.create_server(("127.0.0.1", 0))
+        put("/data/test/google_port", str(server.getsockname()[1]).encode())
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                with conn:
+                    raw = conn.recv(8192)
+                    head, _, body = raw.partition(b"\r\n\r\n")
+                    length = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+                    while len(body) < length:
+                        body += conn.recv(8192)
+                    request = (head + b"\r\n\r\n" + body).decode()
+                    seen.append(request)
+                    url = request.split()[1].split("?")[0]
+                    queue = next(v for k, v in answers.items() if url.endswith(k))
+                    status, body = queue.pop(0) if len(queue) > 1 else queue[0]
+                    conn.sendall(f"HTTP/1.1 {status} x\r\n\r\n{json.dumps(body)}".encode())
+
+        def close():
+            server.shutdown(socket.SHUT_RDWR)
+            server.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.servers.append(types.SimpleNamespace(close=close))
+        return seen
+
+    def google_call(self, path, body=None, header=True):
+        request = urllib.request.Request(f"{BASE}/api/google/{path}", method="POST",
+                                         data=json.dumps(body or {}).encode(),
+                                         headers={"X-PManager-Request": "1"} if header else {})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    def finish_link(self):
+        return wait_for(lambda: (r := self.google_call("link/poll"))["state"] != "pending" and r, "the link")
+
+    def test_linking_google_saves_the_token_and_creates_a_folder(self):
+        seen = self.google({
+            "/device/code": [(200, {"device_code": "dev-1", "user_code": "ABCD-EFGH", "interval": 1,
+                                    "expires_in": 600, "verification_url": "https://www.google.com/device"})],
+            "/token": [(428, {"error": "authorization_pending"}),
+                       (200, {"refresh_token": "1//refresh", "access_token": "ya29.access"})],
+            "/drive/v3/files": [(200, {"id": "folder123"})],
+            "/revoke": [(200, {})],
+        })
+        started = self.google_call("link/start", {"client_id": "abc.apps", "client_secret": "s3cr&t"})
+        self.assertEqual((started["state"], started["user_code"]), ("pending", "ABCD-EFGH"))
+        self.assertEqual(self.finish_link(), {"state": "linked"})
+        self.assertIn("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.file", seen[0])
+        self.assertIn("client_secret=s3cr%26t", seen[1])
+        self.assertIn("Authorization: Bearer ya29.access", seen[-1])
+        with open("/data/garlic/cloud.json") as handle:
+            drive = json.load(handle)["google_drive"]
+        self.assertEqual((drive["refresh_token"], drive["folder_id"], drive["client_secret"]),
+                         ("1//refresh", "folder123", "s3cr&t"))
+        self.assertNotIn("1//refresh", call("/api/settings/cloud"))
+        self.assertEqual(self.google_call("unlink"), {"state": "none"})
+        self.assertIn("token=1%2F%2Frefresh", seen[-1])
+        with open("/data/garlic/cloud.json") as handle:
+            self.assertEqual(json.load(handle)["google_drive"]["refresh_token"], "")
+
+    def test_linking_google_reports_refusals(self):
+        self.google({
+            "/device/code": [(401, {"error": "invalid_client"}),
+                             (200, {"device_code": "d", "user_code": "U", "interval": 1,
+                                    "expires_in": 600, "verification_url": "https://www.google.com/device"})],
+            "/token": [(403, {"error": "access_denied"})],
+        })
+        client = {"client_id": "abc", "client_secret": "def"}
+        self.assertIn("invalid_client", self.google_call("link/start", client)["error"])
+        self.assertEqual(self.google_call("link/start", client)["state"], "pending")
+        self.assertIn("denied", self.finish_link()["error"])
+        self.assertEqual(self.google_call("link/start", client, header=False)["error"], "Request refused")
+
     # ── launching through Payload Manager ───────────────────────
 
     def payload_manager(self, reply):

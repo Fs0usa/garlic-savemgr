@@ -46,6 +46,7 @@
  #include "CMP/pfs_diagnostics.h"
  #include "CMP/instance_control.h"
  #include "CMP/second_layer.h"
+#include "CMP/https.h"
 #ifndef GARLIC_VERSION
 #define GARLIC_VERSION "unversioned"
 #endif
@@ -619,8 +620,8 @@ static void cloud_read_ftp_list(const char *json, cloud_config_t *cfg) {
     cfg->targets.ftp_enabled = cfg->ftp_count > 0;
 }
 
- static int cloud_load_config(cloud_config_t *cfg, char *err, size_t err_sz) {
-     memset(cfg, 0, sizeof(*cfg));
+static void cloud_default_config(cloud_config_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
      snprintf(cfg->provider, sizeof(cfg->provider), "ftp");
      cfg->ftp.port = 21;
      snprintf(cfg->ftp.remote_path, sizeof(cfg->ftp.remote_path), "/");
@@ -633,6 +634,10 @@ static void cloud_read_ftp_list(const char *json, cloud_config_t *cfg) {
      cfg->auto_backup.queue_for_browser_drive = 1;
     snprintf(cfg->targets.local.path, sizeof(cfg->targets.local.path), BACKUP_DEFAULT_LOCAL_DIR);
     snprintf(cfg->targets.usb.path, sizeof(cfg->targets.usb.path), BACKUP_DEFAULT_USB_DIR);
+}
+
+ static int cloud_load_config(cloud_config_t *cfg, char *err, size_t err_sz) {
+    cloud_default_config(cfg);
 
      char *json = NULL;
      int rr = read_file_limited(CLOUD_CONFIG_PATH, &json, 64 * 1024);
@@ -5059,6 +5064,208 @@ static void home_send_payloads(int sock) {
      http_json(sock, "{\"ok\":true}");
  }
 
+/* ── Linking Google Drive ───────────────────────────────────────
+ * Google's sign-in for TVs: the PS5 asks for a code, the user approves it on a
+ * phone, and the PS5 collects a refresh token. The drive.file scope only gives
+ * access to files that PManager creates. */
+#define GOOGLE_DEVICE_URL "https://oauth2.googleapis.com/device/code"
+#define GOOGLE_TOKEN_URL  "https://oauth2.googleapis.com/token"
+#define GOOGLE_REVOKE_URL "https://oauth2.googleapis.com/revoke"
+#define GOOGLE_FILES_URL  "https://www.googleapis.com/drive/v3/files"
+#define GOOGLE_FOLDER     "PManager Saves"
+
+static pthread_mutex_t g_link_mtx = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    int active, interval;
+    time_t expires, next_poll;
+    char device_code[512], client_id[256], client_secret[256];
+} g_link;
+
+static void google_form_add(char *form, size_t cap, const char *name, const char *value) {
+    size_t n = strlen(form);
+    n += (size_t)snprintf(form + n, n < cap ? cap - n : 0, "%s%s=", n ? "&" : "", name);
+    for (const unsigned char *c = (const unsigned char *)value; *c && n + 4 < cap; c++) {
+        if (isalnum(*c) || strchr("-._~", *c)) form[n++] = (char)*c;
+        else n += (size_t)snprintf(form + n, cap - n, "%%%02X", *c);
+    }
+    if (n < cap) form[n] = 0;
+}
+
+static void google_send_error(int sock, const char *state, const char *message) {
+    char escaped[512], json[768];
+    json_escape(message, escaped, sizeof(escaped));
+    snprintf(json, sizeof(json), "{\"state\":\"%s\",\"error\":\"%s\"}", state, escaped);
+    http_json(sock, json);
+}
+
+/* Body: {"client_id":"...","client_secret":"..."}; "********" keeps the saved secret. */
+static void google_link_start(int sock, const char *body) {
+    char id[256] = {0}, secret[256] = {0}, form[2048] = {0}, reply[4096], err[256] = {0};
+    cloud_config_t cfg;
+    int saved = cloud_load_config(&cfg, err, sizeof(err)) == 0;
+    json_get_string(body, "client_id", id, sizeof(id));
+    json_get_string(body, "client_secret", secret, sizeof(secret));
+    if (saved && !id[0]) snprintf(id, sizeof(id), "%s", cfg.drive.client_id);
+    if (saved && is_redacted_secret(secret)) snprintf(secret, sizeof(secret), "%s", cfg.drive.client_secret);
+    if (!id[0] || is_redacted_secret(secret)) {
+        google_send_error(sock, "failed", "Enter the OAuth Client ID and Client Secret first");
+        return;
+    }
+    google_form_add(form, sizeof(form), "client_id", id);
+    google_form_add(form, sizeof(form), "scope", "https://www.googleapis.com/auth/drive.file");
+    int status = cmp_https_request("POST", GOOGLE_DEVICE_URL, NULL, "application/x-www-form-urlencoded",
+                                   form, reply, sizeof(reply), err, sizeof(err));
+    if (status < 0) { google_send_error(sock, "failed", err); return; }
+
+    char code[64] = {0}, url[256] = {0}, device[512] = {0}, reason[128] = {0};
+    json_get_string(reply, "device_code", device, sizeof(device));
+    json_get_string(reply, "user_code", code, sizeof(code));
+    json_get_string(reply, "verification_url", url, sizeof(url));
+    if (status != 200 || !device[0] || !code[0] || !url[0]) {
+        json_get_string(reply, "error", reason, sizeof(reason));
+        snprintf(err, sizeof(err), "Google refused the client (%s). It must be of type \"TVs and Limited Input devices\"",
+                 reason[0] ? reason : "no reason given");
+        google_send_error(sock, "failed", err);
+        return;
+    }
+    int interval = json_get_int_default(reply, "interval", 5);
+    int expires = json_get_int_default(reply, "expires_in", 1800);
+
+    pthread_mutex_lock(&g_link_mtx);
+    g_link.active = 1;
+    g_link.interval = interval;
+    g_link.expires = time(NULL) + expires;
+    g_link.next_poll = time(NULL) + interval;
+    snprintf(g_link.device_code, sizeof(g_link.device_code), "%s", device);
+    snprintf(g_link.client_id, sizeof(g_link.client_id), "%s", id);
+    snprintf(g_link.client_secret, sizeof(g_link.client_secret), "%s", secret);
+    pthread_mutex_unlock(&g_link_mtx);
+
+    char code_e[128], url_e[512], json[1024];
+    json_escape(code, code_e, sizeof(code_e));
+    json_escape(url, url_e, sizeof(url_e));
+    snprintf(json, sizeof(json), "{\"state\":\"pending\",\"user_code\":\"%s\",\"verification_url\":\"%s\",\"interval\":%d,\"expires_in\":%d}",
+             code_e, url_e, interval, expires);
+    http_json(sock, json);
+}
+
+/* Keeps the current folder if PManager can still see it, else creates one. */
+static void google_ensure_folder(const char *access, char *folder, size_t cap) {
+    char auth[2200], url[512], reply[4096], err[256];
+    snprintf(auth, sizeof(auth), "Bearer %s", access);
+    if (folder[0] && strspn(folder, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == strlen(folder)) {
+        snprintf(url, sizeof(url), GOOGLE_FILES_URL "/%s?fields=id,trashed", folder);
+        if (cmp_https_request("GET", url, auth, NULL, NULL, reply, sizeof(reply), err, sizeof(err)) == 200 &&
+            !json_get_bool_default(reply, "trashed", 0))
+            return;
+    }
+    folder[0] = 0;
+    if (cmp_https_request("POST", GOOGLE_FILES_URL "?fields=id", auth, "application/json",
+                          "{\"name\":\"" GOOGLE_FOLDER "\",\"mimeType\":\"application/vnd.google-apps.folder\"}",
+                          reply, sizeof(reply), err, sizeof(err)) == 200)
+        json_get_string(reply, "id", folder, cap);
+}
+
+/* Called by the page while it shows the code. Asks Google at most once per interval. */
+static void google_link_poll(int sock) {
+    char form[2048] = {0}, reply[8192], err[256] = {0}, reason[128] = {0};
+    pthread_mutex_lock(&g_link_mtx);
+    if (!g_link.active) {
+        pthread_mutex_unlock(&g_link_mtx);
+        http_json(sock, "{\"state\":\"none\"}");
+        return;
+    }
+    if (time(NULL) >= g_link.expires) {
+        g_link.active = 0;
+        pthread_mutex_unlock(&g_link_mtx);
+        google_send_error(sock, "failed", "The code expired. Start again");
+        return;
+    }
+    if (time(NULL) < g_link.next_poll) {
+        pthread_mutex_unlock(&g_link_mtx);
+        http_json(sock, "{\"state\":\"pending\"}");
+        return;
+    }
+    g_link.next_poll = time(NULL) + g_link.interval;
+    google_form_add(form, sizeof(form), "client_id", g_link.client_id);
+    google_form_add(form, sizeof(form), "client_secret", g_link.client_secret);
+    google_form_add(form, sizeof(form), "device_code", g_link.device_code);
+    google_form_add(form, sizeof(form), "grant_type", "urn:ietf:params:oauth:grant-type:device_code");
+
+    int status = cmp_https_request("POST", GOOGLE_TOKEN_URL, NULL, "application/x-www-form-urlencoded",
+                                   form, reply, sizeof(reply), err, sizeof(err));
+    char refresh[512] = {0}, access[2048] = {0};
+    json_get_string(reply, "refresh_token", refresh, sizeof(refresh));
+    json_get_string(reply, "access_token", access, sizeof(access));
+    json_get_string(reply, "error", reason, sizeof(reason));
+    if (status < 0 || !strcmp(reason, "authorization_pending") || !strcmp(reason, "slow_down")) {
+        if (!strcmp(reason, "slow_down")) g_link.interval += 5;
+        pthread_mutex_unlock(&g_link_mtx);
+        http_json(sock, "{\"state\":\"pending\"}");
+        return;
+    }
+    g_link.active = 0;
+    if (status != 200 || !refresh[0]) {
+        pthread_mutex_unlock(&g_link_mtx);
+        google_send_error(sock, "failed", !strcmp(reason, "access_denied") ? "Access was denied on the phone"
+                                                                           : "Google did not give a sign-in token");
+        return;
+    }
+
+    cloud_config_t cfg;
+    if (cloud_load_config(&cfg, err, sizeof(err)) < 0) cloud_default_config(&cfg);
+    snprintf(cfg.drive.client_id, sizeof(cfg.drive.client_id), "%s", g_link.client_id);
+    snprintf(cfg.drive.client_secret, sizeof(cfg.drive.client_secret), "%s", g_link.client_secret);
+    snprintf(cfg.drive.refresh_token, sizeof(cfg.drive.refresh_token), "%s", refresh);
+    cfg.drive.access_token[0] = 0;
+    snprintf(cfg.drive.auth_mode, sizeof(cfg.drive.auth_mode), "oauth_refresh");
+    cfg.enabled = 1;
+    cfg.targets.drive_enabled = 1;
+    google_ensure_folder(access, cfg.drive.folder_id, sizeof(cfg.drive.folder_id));
+    int ok = cloud_save_config(&cfg, err, sizeof(err)) == 0;
+    pthread_mutex_unlock(&g_link_mtx);
+    if (!ok) google_send_error(sock, "failed", err);
+    else if (!cfg.drive.folder_id[0])
+        google_send_error(sock, "failed", "Signed in, but the Drive folder could not be created. Is the Google Drive API enabled?");
+    else http_json(sock, "{\"state\":\"linked\"}");
+}
+
+static void google_unlink(int sock) {
+    cloud_config_t cfg;
+    char form[1024] = {0}, reply[1024], err[256] = {0};
+    pthread_mutex_lock(&g_link_mtx);
+    g_link.active = 0;
+    pthread_mutex_unlock(&g_link_mtx);
+    if (cloud_load_config(&cfg, err, sizeof(err)) < 0) { google_send_error(sock, "failed", err); return; }
+    if (cfg.drive.refresh_token[0]) {
+        google_form_add(form, sizeof(form), "token", cfg.drive.refresh_token);
+        cmp_https_request("POST", GOOGLE_REVOKE_URL, NULL, "application/x-www-form-urlencoded",
+                          form, reply, sizeof(reply), err, sizeof(err));
+    }
+    cfg.drive.refresh_token[0] = 0;
+    cfg.drive.access_token[0] = 0;
+    cfg.targets.drive_enabled = 0;
+    if (cloud_save_config(&cfg, err, sizeof(err)) < 0) google_send_error(sock, "failed", err);
+    else http_json(sock, "{\"state\":\"none\"}");
+}
+
+/* Other websites cannot send the header: our preflight does not allow it. */
+static void google_handle(int sock, const char *url, const char *req, int n, char *iobuf) {
+    if (!strcasestr(req, "\r\nX-PManager-Request: 1")) {
+        google_send_error(sock, "failed", "Request refused");
+        return;
+    }
+    if (!strcmp(url, "/api/google/link/poll")) { google_link_poll(sock); return; }
+    if (!strcmp(url, "/api/google/unlink")) { google_unlink(sock); return; }
+    if (strcmp(url, "/api/google/link/start")) { google_send_error(sock, "failed", "Unknown request"); return; }
+    char *body = NULL, err[128] = {0};
+    size_t length = 0;
+    if (read_request_body(sock, (char *)req, n, iobuf, &body, &length, err, sizeof(err)) < 0)
+        google_send_error(sock, "failed", err);
+    else google_link_start(sock, body);
+    free(body);
+}
+
  static void cloud_send_package_response(int sock, const char *filename, const mem_buf_t *pkg) {
      char hdr[1024];
      int hlen = snprintf(hdr, sizeof(hdr),
@@ -5644,6 +5851,14 @@ static void cloud_send_pending(int sock) {
 
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload", 17) == 0) {
          cloud_begin_upload_save(sock, url);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "POST") == 0 && strncmp(url, "/api/google/", 12) == 0) {
+         char *iobuf = malloc(BUF_SIZE);
+         if (iobuf) google_handle(sock, url, req, n, iobuf);
+         free(iobuf);
          close(sock);
          return NULL;
      }

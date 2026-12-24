@@ -557,6 +557,9 @@
     .queue-row.failed { border-color: #a54a4a }
     .queue-row .btn { margin-top: 10px }
     .queue-row small { display: block; font-size: 11px; color: var(--dm); overflow-wrap: anywhere }
+    #googleCode svg.qr { width: 220px; height: 220px; fill: initial; stroke: none; border-radius: 8px; display: block }
+    #googleCode a { color: var(--ac); overflow-wrap: anywhere }
+    #googleCode strong { display: block; font-size: 30px; letter-spacing: .12em; margin: 12px 0 4px; user-select: text }
     .logw[hidden] { display: none }
     .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
     .logs-page .cat-actions { margin-top: 0 }
@@ -1598,12 +1601,7 @@ async function renderSettings() {
         + '<button type="button" class="btn" onclick="testCloudSettings()">Test saved servers</button></div>')
       + settingsCategory('drive', 'Google Drive', 'Upload backups through this browser',
         check('setTargetDrive', 'Send backups to Google Drive', driveTarget.enabled || (!targets.google_drive && cfg.provider === 'google_drive'))
-        + '<label class="field">Mode</label>'
-        + '<select id="setDriveMode" onchange="updateSettingsVisibility()">'
-        + '<option value="browser"' + ((gd.mode || 'browser') === 'browser' ? ' selected' : '') + '>Browser Assisted</option>'
-        + '<option value="direct"' + (gd.mode === 'direct' ? ' selected' : '') + '>Direct PS5 (requires TLS backend)</option>'
-        + '</select>'
-        + settingsInput('setDriveFolder', 'Folder ID (required)', gd.folder_id || '')
+        + settingsInput('setDriveFolder', 'Folder ID (filled in when you link)', gd.folder_id || '')
         + '<label class="field">Browser Upload Auth</label>'
         + '<select id="setDriveAuth" onchange="updateSettingsVisibility()">'
         + '<option value="oauth_refresh"' + (driveAuth === 'oauth_refresh' ? ' selected' : '') + '>OAuth2 (Personal My Drive)</option>'
@@ -1612,17 +1610,14 @@ async function renderSettings() {
         + '<div id="driveOAuthRefreshSettings">'
         + settingsInput('setDriveClientId', 'OAuth Client ID', gd.client_id || '')
         + settingsInput('setDriveClientSecret', 'OAuth Client Secret', gd.client_secret || '', 'password')
-        + settingsInput('setDriveRefreshToken', 'OAuth Refresh Token', gd.refresh_token || '', 'password')
-        + settingsInput('setDriveAccessToken', 'OAuth Access Token', accessToken, 'password')
-        + help('All four values come from your Google OAuth client. Secrets show ******** when already stored. An expired access token is renewed with the refresh token.')
-        + help('Setup: <a href="https://developers.google.com/oauthplayground/" target="_blank" rel="noopener">Google OAuth Playground</a> → gear icon → use your OAuth credentials → Drive API v3 scope → Authorize → Exchange → copy both tokens.')
+        + googleLinkHtml(gd)
         + '</div>'
         + '<div id="driveSaSettings">'
         + settingsTextarea('setDriveServiceAccount', 'Service Account JSON (stored in this browser by default)', saForTextarea, 8)
         + check('setDriveSaveSa', 'Also save service account to PS5 config', false)
         + help('Service accounts can upload only to Shared Drives or Workspace delegated drives.')
         + '</div>'
-        + '<p class="help" id="directNote">Direct PS5 upload is not available in this build.</p>'
+        + ''
         + '<div class="cat-actions"><button type="button" class="btn" onclick="testDriveAccess()">Test Drive Access</button>'
         + '<button type="button" class="btn" onclick="drainDriveQueue(true)">Upload Pending Drive Backups</button></div>')
       + settingsCategory('folders', 'USB and PS5 folders', 'Where ZIP backups are written',
@@ -1653,12 +1648,363 @@ async function renderSettings() {
   }
 }
 
+/* QR encoder from maxjivi05/PS5-Tools (GPL-3.0); its Reed-Solomon and mask
+ * routines come from Project Nayuki's QR Code generator (MIT). */
+const QR = (() => {
+  const VERSIONS = [
+    null,
+    { ec: 10, groups: [[1, 16]], align: [] },
+    { ec: 16, groups: [[1, 28]], align: [6, 18] },
+    { ec: 26, groups: [[1, 44]], align: [6, 22] },
+    { ec: 18, groups: [[2, 32]], align: [6, 26] },
+    { ec: 24, groups: [[2, 43]], align: [6, 30] },
+    { ec: 16, groups: [[4, 27]], align: [6, 34] },
+    { ec: 18, groups: [[4, 31]], align: [6, 22, 38] },
+    { ec: 22, groups: [[2, 38], [2, 39]], align: [6, 24, 42] },
+    { ec: 22, groups: [[3, 36], [2, 37]], align: [6, 26, 46] },
+    { ec: 26, groups: [[4, 43], [1, 44]], align: [6, 28, 50] }
+  ];
+
+  function gfMul(x, y) {
+    let z = 0;
+    for (let i = 7; i >= 0; i--) {
+      z = (z << 1) ^ ((z >>> 7) * 0x11d);
+      z ^= ((y >>> i) & 1) * x;
+    }
+    return z & 0xff;
+  }
+
+  function rsDivisor(degree) {
+    const result = new Array(degree).fill(0);
+    result[degree - 1] = 1;
+    let root = 1;
+    for (let i = 0; i < degree; i++) {
+      for (let j = 0; j < result.length; j++) {
+        result[j] = gfMul(result[j], root);
+        if (j + 1 < result.length) result[j] ^= result[j + 1];
+      }
+      root = gfMul(root, 0x02);
+    }
+    return result;
+  }
+
+  function rsRemainder(data, divisor) {
+    const result = new Array(divisor.length).fill(0);
+    for (const b of data) {
+      const factor = b ^ result.shift();
+      result.push(0);
+      for (let i = 0; i < divisor.length; i++) result[i] ^= gfMul(divisor[i], factor);
+    }
+    return result;
+  }
+
+  function utf8(text) {
+    return Array.from(new TextEncoder().encode(text));
+  }
+
+  function dataCapacity(v) {
+    return VERSIONS[v].groups.reduce((s, g) => s + g[0] * g[1], 0);
+  }
+
+  function encodeData(bytes, v) {
+    const bits = [];
+    const put = (val, len) => {
+      for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
+    };
+    put(4, 4);
+    put(bytes.length, v < 10 ? 8 : 16);
+    bytes.forEach(b => put(b, 8));
+    const cap = dataCapacity(v) * 8;
+    put(0, Math.min(4, cap - bits.length));
+    while (bits.length % 8) bits.push(0);
+    const out = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+      out.push(b);
+    }
+    for (let pad = 0xec; out.length < dataCapacity(v); pad ^= 0xec ^ 0x11) out.push(pad);
+    return out;
+  }
+
+  function interleave(data, v) {
+    const info = VERSIONS[v];
+    const div = rsDivisor(info.ec);
+    const blocks = [];
+    let off = 0;
+    for (const [count, len] of info.groups) {
+      for (let i = 0; i < count; i++) {
+        const d = data.slice(off, off + len);
+        off += len;
+        blocks.push({ d, e: rsRemainder(d, div) });
+      }
+    }
+    const out = [];
+    const maxLen = Math.max(...blocks.map(b => b.d.length));
+    for (let i = 0; i < maxLen; i++) blocks.forEach(b => i < b.d.length && out.push(b.d[i]));
+    for (let i = 0; i < info.ec; i++) blocks.forEach(b => out.push(b.e[i]));
+    return out;
+  }
+
+  function build(v, codewords, mask) {
+    const size = v * 4 + 17;
+    const m = Array.from({ length: size }, () => new Array(size).fill(false));
+    const fn = Array.from({ length: size }, () => new Array(size).fill(false));
+    const set = (x, y, dark) => {
+      m[y][x] = dark;
+      fn[y][x] = true;
+    };
+    for (let i = 0; i < size; i++) {
+      set(6, i, i % 2 === 0);
+      set(i, 6, i % 2 === 0);
+    }
+    const finder = (cx, cy) => {
+      for (let dy = -4; dy <= 4; dy++) {
+        for (let dx = -4; dx <= 4; dx++) {
+          const x = cx + dx;
+          const y = cy + dy;
+          if (x < 0 || y < 0 || x >= size || y >= size) continue;
+          const dist = Math.max(Math.abs(dx), Math.abs(dy));
+          set(x, y, dist !== 2 && dist !== 4);
+        }
+      }
+    };
+    finder(3, 3);
+    finder(size - 4, 3);
+    finder(3, size - 4);
+    const al = VERSIONS[v].align;
+    for (let i = 0; i < al.length; i++) {
+      for (let j = 0; j < al.length; j++) {
+        if ((i === 0 && j === 0) || (i === 0 && j === al.length - 1) || (i === al.length - 1 && j === 0)) continue;
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dx = -2; dx <= 2; dx++) set(al[i] + dx, al[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+        }
+      }
+    }
+    const fmt = formatBits(mask);
+    const bit = (val, i) => ((val >>> i) & 1) !== 0;
+    for (let i = 0; i <= 5; i++) set(8, i, bit(fmt, i));
+    set(8, 7, bit(fmt, 6));
+    set(8, 8, bit(fmt, 7));
+    set(7, 8, bit(fmt, 8));
+    for (let i = 9; i < 15; i++) set(14 - i, 8, bit(fmt, i));
+    for (let i = 0; i < 8; i++) set(size - 1 - i, 8, bit(fmt, i));
+    for (let i = 8; i < 15; i++) set(8, size - 15 + i, bit(fmt, i));
+    set(8, size - 8, true);
+    if (v >= 7) {
+      let rem = v;
+      for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+      const vb = (v << 12) | rem;
+      for (let i = 0; i < 18; i++) {
+        const a = size - 11 + (i % 3);
+        const b = Math.floor(i / 3);
+        set(a, b, bit(vb, i));
+        set(b, a, bit(vb, i));
+      }
+    }
+    let i = 0;
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let vert = 0; vert < size; vert++) {
+        for (let j = 0; j < 2; j++) {
+          const x = right - j;
+          const upward = ((right + 1) & 2) === 0;
+          const y = upward ? size - 1 - vert : vert;
+          if (!fn[y][x] && i < codewords.length * 8) {
+            m[y][x] = bit(codewords[i >>> 3], 7 - (i & 7));
+            i++;
+          }
+        }
+      }
+    }
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (fn[y][x]) continue;
+        let inv;
+        switch (mask) {
+          case 0: inv = (x + y) % 2 === 0; break;
+          case 1: inv = y % 2 === 0; break;
+          case 2: inv = x % 3 === 0; break;
+          case 3: inv = (x + y) % 3 === 0; break;
+          case 4: inv = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0; break;
+          case 5: inv = ((x * y) % 2) + ((x * y) % 3) === 0; break;
+          case 6: inv = (((x * y) % 2) + ((x * y) % 3)) % 2 === 0; break;
+          default: inv = (((x + y) % 2) + ((x * y) % 3)) % 2 === 0;
+        }
+        if (inv) m[y][x] = !m[y][x];
+      }
+    }
+    return m;
+  }
+
+  function formatBits(mask) {
+    const data = (0 << 3) | mask;
+    let rem = data;
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    return ((data << 10) | rem) ^ 0x5412;
+  }
+
+  function penalty(m) {
+    const size = m.length;
+    let score = 0;
+    const lines = [];
+    for (let y = 0; y < size; y++) lines.push(m[y]);
+    for (let x = 0; x < size; x++) lines.push(m.map(r => r[x]));
+    for (const line of lines) {
+      let run = 1;
+      for (let i = 1; i <= line.length; i++) {
+        if (i < line.length && line[i] === line[i - 1]) {
+          run++;
+        } else {
+          if (run >= 5) score += 3 + (run - 5);
+          run = 1;
+        }
+      }
+      const s = line.map(b => (b ? "1" : "0")).join("");
+      let idx = -1;
+      while ((idx = s.indexOf("1011101", idx + 1)) !== -1) {
+        const before = s.slice(Math.max(0, idx - 4), idx);
+        const after = s.slice(idx + 7, idx + 11);
+        if ((idx < 4 || before === "0000") || (idx + 11 > s.length || after === "0000")) score += 40;
+      }
+    }
+    for (let y = 0; y < size - 1; y++) {
+      for (let x = 0; x < size - 1; x++) {
+        const c = m[y][x];
+        if (c === m[y][x + 1] && c === m[y + 1][x] && c === m[y + 1][x + 1]) score += 3;
+      }
+    }
+    let dark = 0;
+    m.forEach(r => r.forEach(b => b && dark++));
+    const total = size * size;
+    score += Math.floor(Math.abs(dark * 20 - total * 10) / total) * 10;
+    return score;
+  }
+
+  function encode(text) {
+    const bytes = utf8(text);
+    let v = 1;
+    while (v <= 10 && dataCapacity(v) < bytes.length + (v < 10 ? 2 : 3)) v++;
+    if (v > 10) throw new Error("qr: too long");
+    const cw = interleave(encodeData(bytes, v), v);
+    let best = null;
+    let bestScore = Infinity;
+    for (let mask = 0; mask < 8; mask++) {
+      const m = build(v, cw, mask);
+      const p = penalty(m);
+      if (p < bestScore) {
+        bestScore = p;
+        best = m;
+      }
+    }
+    return best;
+  }
+
+  function svg(text, label) {
+    const m = encode(text);
+    const size = m.length;
+    const quiet = 4;
+    const dim = size + quiet * 2;
+    let path = "";
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) if (m[y][x]) path += "M" + (x + quiet) + "," + (y + quiet) + "h1v1h-1z";
+    }
+    const ns = "http://www.w3.org/2000/svg";
+    const s = document.createElementNS(ns, "svg");
+    s.setAttribute("viewBox", "0 0 " + dim + " " + dim);
+    s.setAttribute("class", "qr");
+    s.setAttribute("role", "img");
+    if (label) s.setAttribute("aria-label", label);
+    s.setAttribute("shape-rendering", "crispEdges");
+    const bg = document.createElementNS(ns, "rect");
+    bg.setAttribute("width", dim);
+    bg.setAttribute("height", dim);
+    bg.setAttribute("fill", "#fff");
+    const fg = document.createElementNS(ns, "path");
+    fg.setAttribute("d", path);
+    fg.setAttribute("fill", "#000");
+    s.appendChild(bg);
+    s.appendChild(fg);
+    return s;
+  }
+
+  return { encode, svg };
+})();
+
+/* ── Linking Google Drive ──────────────────────────── */
+let googlePoll = 0;
+
+function googleLinkHtml(gd) {
+  const linked = !!gd.refresh_token;
+  return '<div class="google-link"><p class="help" id="googleStatus">' + (linked ? 'A Google account is linked.' : 'No Google account is linked.') + '</p>'
+    + '<div id="googleCode"></div><div class="cat-actions">'
+    + '<button type="button" class="btn grn" id="googleLink" onclick="linkGoogle()">' + (linked ? 'Link another account' : 'Link Google account') + '</button>'
+    + (linked ? '<button type="button" class="btn red" onclick="unlinkGoogle()">Unlink</button>' : '') + '</div>'
+    + '<p class="help">Once: in <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud</a>, enable the Google Drive API and create an OAuth client of type "TVs and Limited Input devices". Set the consent screen to "In production", or Google ends the link after 7 days.</p></div>';
+}
+
+async function googleCall(path, body) {
+  const r = await fetch('/api/google/' + path, {
+    method: 'POST', headers: { 'X-PManager-Request': '1', 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined
+  });
+  return r.json();
+}
+
+function forgetDriveTokens() {
+  localStorage.removeItem('gdrive_access_token');
+  Object.keys(sessionStorage).filter(k => k.startsWith('gdrive_oauth_cache_')).forEach(k => sessionStorage.removeItem(k));
+}
+
+async function linkGoogle() {
+  clearTimeout(googlePoll);
+  $('googleStatus').textContent = 'Asking Google for a code...';
+  try {
+    const d = await googleCall('link/start', { client_id: $('setDriveClientId').value.trim(), client_secret: $('setDriveClientSecret').value });
+    if (d.state !== 'pending') throw new Error(d.error || 'Could not start');
+    const box = $('googleCode');
+    box.innerHTML = '<div class="google-code"></div><strong></strong><a target="_blank" rel="noopener"></a>';
+    box.querySelector('div').appendChild(QR.svg(d.verification_url, 'QR code for the Google sign-in page'));
+    box.querySelector('strong').textContent = d.user_code;
+    const link = box.querySelector('a');
+    link.textContent = d.verification_url;
+    link.href = d.verification_url.startsWith('https://') ? d.verification_url : '#';
+    $('googleStatus').textContent = 'Scan the QR code with your phone, or open the address below, and enter the code.';
+    pollGoogle();
+  } catch (e) {
+    $('googleStatus').textContent = e.message;
+    log('Google link failed: ' + e.message, 'err');
+  }
+}
+
+async function pollGoogle() {
+  clearTimeout(googlePoll);
+  if (!$('googleCode')) return;
+  let d = { state: 'pending' };
+  try { d = await googleCall('link/poll'); } catch (e) {}
+  if (d.state === 'pending') { googlePoll = setTimeout(pollGoogle, 2000); return; }
+  if (d.state === 'linked') {
+    forgetDriveTokens();
+    log('Google Drive linked', 'ok');
+    renderSettings();
+    return;
+  }
+  $('googleCode').innerHTML = '';
+  $('googleStatus').textContent = d.error || 'Linking stopped. Start again.';
+}
+
+async function unlinkGoogle() {
+  if (!await showConfirmModal('Unlink the Google account? Backups already in Drive stay there.', 'Unlink')) return;
+  const d = await googleCall('unlink');
+  if (d.error) { log('Unlink failed: ' + d.error, 'err'); return; }
+  forgetDriveTokens();
+  log('Google Drive unlinked', 'ok');
+  renderSettings();
+}
+
 function updateSettingsVisibility() {
-  const mode = $('setDriveMode') ? $('setDriveMode').value : 'browser';
   const auth = $('setDriveAuth') ? $('setDriveAuth').value : 'service_account';
   if ($('driveOAuthRefreshSettings')) $('driveOAuthRefreshSettings').style.display = auth === 'oauth_refresh' ? 'block' : 'none';
   if ($('driveSaSettings')) $('driveSaSettings').style.display = auth === 'service_account' ? 'block' : 'none';
-  if ($('directNote')) $('directNote').style.display = mode === 'direct' ? 'block' : 'none';
 }
 
 function normalizeDriveToken(token) {
@@ -1709,13 +2055,13 @@ async function saveCloudSettings() {
       keep_last: Math.min(1000, Math.max(0, parseInt($('setTargetKeepLast').value || '0', 10) || 0))
     },
     google_drive: {
-      mode: $('setDriveMode').value,
+      mode: 'browser',
       auth_mode: driveAuth,
       folder_id: $('setDriveFolder').value.trim(),
       client_id: $('setDriveClientId') ? $('setDriveClientId').value.trim() : '',
       client_secret: $('setDriveClientSecret') ? $('setDriveClientSecret').value : '',
-      refresh_token: $('setDriveRefreshToken') ? $('setDriveRefreshToken').value.trim() : '',
-      access_token: $('setDriveAccessToken') ? $('setDriveAccessToken').value.trim() : '',
+      refresh_token: '********', /* set by linking; keeps the saved one */
+      access_token: '********',
       service_account: $('setDriveSaveSa').checked ? serviceAccount : {}
     },
     auto_backup: {

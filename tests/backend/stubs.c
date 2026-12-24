@@ -49,3 +49,69 @@ int sceFsCreatePfsSaveDataImage() { return -1; }
 int sceFsUfsAllocateSaveData() { return -1; }
 int sysctlbyname() { return -1; }
 int kernel_set_ucred_uid() { return 0; }
+
+/* ── HTTPS ──────────────────────────────────────────────────────
+ * Stands in for sceHttp2: requests go in plain text to a fake Google on
+ * 127.0.0.1, at the port written in /data/test/google_port. */
+#include <arpa/inet.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static struct { char head[4096], reply[8192]; size_t at, size; int status; } web;
+
+int sceSslInit(size_t size) { (void)size; return 1; }
+int sceHttp2Init(int pool, int ssl, size_t size, int max) { (void)pool; (void)ssl; (void)size; (void)max; return 1; }
+int sceHttp2CreateTemplate(int context, const char *agent, int version, int proxy) {
+    (void)context; (void)agent; (void)version; (void)proxy; return 1;
+}
+int sceHttp2CreateRequestWithURL(int id, const char *method, const char *url, uint64_t length) {
+    (void)id;
+    snprintf(web.head, sizeof(web.head), "%s %s HTTP/1.0\r\nContent-Length: %llu\r\n", method, url,
+             (unsigned long long)length);
+    return 1;
+}
+int sceHttp2AddRequestHeader(int id, const char *name, const char *value, uint32_t mode) {
+    (void)id; (void)mode;
+    size_t used = strlen(web.head);
+    snprintf(web.head + used, sizeof(web.head) - used, "%s: %s\r\n", name, value);
+    return 0;
+}
+int sceHttp2SetConnectTimeOut(int id, uint32_t us) { (void)id; (void)us; return 0; }
+int sceHttp2SetRecvTimeOut(int id, uint32_t us) { (void)id; (void)us; return 0; }
+int sceHttp2SendRequest(int id, const void *body, size_t size) {
+    (void)id;
+    FILE *f = fopen("/data/test/google_port", "r");
+    int port = 0;
+    if (!f) return -1;
+    if (fscanf(f, "%d", &port) != 1) port = 0;
+    fclose(f);
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port) };
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&to, sizeof(to))) { close(fd); return -1; }
+    if (write(fd, web.head, strlen(web.head)) < 0 || write(fd, "\r\n", 2) < 0 ||
+        (size && write(fd, body, size) < 0)) { close(fd); return -1; }
+    size_t got = 0;
+    ssize_t n;
+    while (got < sizeof(web.reply) - 1 && (n = read(fd, web.reply + got, sizeof(web.reply) - 1 - got)) > 0)
+        got += (size_t)n;
+    close(fd);
+    web.reply[got] = 0;
+    char *start = strstr(web.reply, "\r\n\r\n");
+    if (got < 12 || !start) return -1;
+    web.status = atoi(web.reply + 9);
+    web.at = (size_t)(start + 4 - web.reply);
+    web.size = got;
+    return 0;
+}
+int sceHttp2GetStatusCode(int id, int *status) { (void)id; *status = web.status; return 0; }
+int sceHttp2ReadData(int id, void *out, size_t cap) {
+    (void)id;
+    size_t n = web.size - web.at;
+    if (n > cap) n = cap;
+    memcpy(out, web.reply + web.at, n);
+    web.at += n;
+    return (int)n;
+}
+int sceHttp2DeleteRequest(int id) { (void)id; return 0; }

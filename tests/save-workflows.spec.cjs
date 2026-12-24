@@ -645,3 +645,18 @@ test('A failed backup can be retried for just the destination that failed', asyn
   await expect(page.locator('.queue-row.failed')).toHaveCount(0);
   await expect.poll(() => calls).toEqual([null, null, 'local']);
 });
+
+test('Linking Google shows the code and a QR code, then confirms', async ({ page }) => {
+  let linked = false;
+  await openApp(page, {
+    '/api/settings/cloud': route => json(route, { config: { google_drive: { client_id: 'abc', client_secret: '********', refresh_token: linked ? '********' : '' } } }),
+    '/api/google/link/start': route => json(route, { state: 'pending', user_code: 'ABCD-EFGH', verification_url: 'https://www.google.com/device' }),
+    '/api/google/link/poll': route => { const state = linked ? 'linked' : 'pending'; linked = true; return json(route, { state }); },
+  });
+  await page.locator('nav .tab[data-tab="settings"]').click();
+  await page.locator('summary', { hasText: 'Google Drive' }).click();
+  await page.getByRole('button', { name: 'Link Google account' }).click();
+  await expect(page.locator('#googleCode strong')).toHaveText('ABCD-EFGH');
+  await expect(page.locator('#googleCode svg')).toBeVisible();
+  await expect(page.locator('#googleStatus')).toHaveText('A Google account is linked.', { timeout: 10000 });
+});
