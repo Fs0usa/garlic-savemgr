@@ -70,7 +70,7 @@ jobs:
 
       # A push to main publishes v<version>.<run number>; a v* tag publishes that tag.
       - name: Create release
-        if: ${{ github.event_name == 'push' || github.event.inputs.release_tag != '' }}
+        if: ${{ github.event_name != 'pull_request' }}
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
