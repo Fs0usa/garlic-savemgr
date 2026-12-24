@@ -560,6 +560,7 @@
     .queue-track div { height: 100%; background: var(--ac) }
     .queue-row.done .queue-track div { background: #3fbf7f }
     .queue-row.failed { border-color: #a54a4a }
+    .queue-row.cancelled { opacity: .6 }
     .queue-row .btn { margin-top: 10px }
     .queue-row small { display: block; font-size: 11px; color: var(--dm); overflow-wrap: anywhere }
     #googleCode svg.qr { width: 220px; height: 220px; fill: initial; stroke: none; border-radius: 8px; display: block }
@@ -5481,7 +5482,7 @@ let ps5Job = null; /* what the PS5 itself reports, e.g. an automatic backup */
 let queuePoll = 0;
 let pendingBackups = []; /* automatic backups the PS5 still has to repeat */
 
-const QUEUE_STATES = { waiting: 'Waiting', running: 'Running', done: 'Done', failed: 'Failed' };
+const QUEUE_STATES = { waiting: 'Waiting', running: 'Running', done: 'Done', failed: 'Failed', cancelled: 'Cancelled' };
 
 function queueRowHtml(title, detail, state, fraction, extra) {
   const pct = Math.round(Math.min(1, Math.max(0, fraction)) * 100);
@@ -5527,6 +5528,49 @@ async function loadSharedQueue() {
   });
 }
 
+/* 0 keep going, 1 stop, 2 stop and clear. Kept on the PS5, so any browser can ask. */
+let stopRequested = 0;
+
+function queuePost(path) {
+  return rawFetch(path, { method: 'POST', headers: { 'X-PManager-Request': '1' } }).catch(() => {});
+}
+
+async function stopAsked() {
+  try { stopRequested = Math.max(stopRequested, (await (await rawFetch('/api/queue')).json()).stop || 0); } catch (e) {}
+  return stopRequested;
+}
+
+async function startQueue() {
+  stopRequested = 0;
+  await queuePost('/api/queue/start');
+}
+
+function cancelItems(items) {
+  items.forEach(i => { i.state = 'cancelled'; i.fraction = 0; i.note = 'Queue stopped'; });
+  log('Queue stopped: ' + items.length + ' backup(s) cancelled', 'warn');
+}
+
+async function stopQueue() {
+  stopRequested = Math.max(stopRequested, 1);
+  powerAfterBackup = false;
+  log('Stopping the queue after the current game', 'warn');
+  renderQueue();
+  await queuePost('/api/queue/stop');
+}
+
+async function clearQueue() {
+  const busy = bulkRunning || sharedRemote;
+  if (busy) { stopRequested = 2; powerAfterBackup = false; }
+  /* The game being copied stays listed until it finishes. */
+  backupQueue = busy ? backupQueue.filter(i => i.state === 'running') : [];
+  pendingBackups = [];
+  if (!sharedRemote) ownsQueue = true;
+  log('Queue cleared', 'ok');
+  renderQueue();
+  await queuePost('/api/queue/stop?clear=1');
+  publishQueue();
+}
+
 async function loadHistory() {
   try { historyItems = (await (await fetch('/api/history')).json()).items || []; } catch (e) {}
 }
@@ -5561,7 +5605,11 @@ function renderQueue() {
   const other = !bulkRunning && !sharedRemote && ps5Job && ps5Job.running
     ? queueRowHtml(ps5Who && ps5Who.title ? gameName(ps5Who.title) : ps5Job.active || 'Backup',
       ps5Who && ps5Who.auto ? 'Automatic backup, started by the PS5' : 'Started from another browser', 'running', (ps5Job.progress || 0) / 100) : '';
-  const finished = backupQueue.some(q => q.state === 'done' || q.state === 'failed');
+  const busy = bulkRunning || sharedRemote;
+  const actions = (busy
+      ? '<button type="button" class="btn red" id="stopQueue"' + (stopRequested ? ' disabled' : '') + '>' + (stopRequested ? 'Stopping after this game' : 'Stop queue') + '</button> '
+      : failedItems.length ? '<button type="button" class="btn grn" id="retryAll">Retry all failed</button> ' : '')
+    + (backupQueue.length || pendingBackups.length ? '<button type="button" class="btn" id="clearQueue">Clear queue</button>' : '');
   let page = c.querySelector('.queue-page');
   if (!page) {
     c.innerHTML = '<div class="queue-page"></div>';
@@ -5570,9 +5618,7 @@ function renderQueue() {
   const html = (powerAfterBackup ? '<div class="power-after" role="status"><span>The PS5 powers off when these backups finish without errors.</span>'
       + '<button type="button" class="btn" id="keepOn">Do not power off</button></div>' : '')
     + (sharedRemote ? '<p class="help">Running in another browser.</p>' : '')
-    + (finished && !bulkRunning && !sharedRemote ? '<div class="cat-actions">'
-      + (failedItems.length ? '<button type="button" class="btn grn" id="retryAll">Retry all failed</button> ' : '')
-      + '<button type="button" class="btn" onclick="backupQueue = []; ownsQueue = true; publishQueue(); renderQueue()">Clear list</button></div>' : '')
+    + (actions ? '<div class="cat-actions">' + actions + '</div>' : '')
     + (other + mine + later || '<p class="help">Nothing is being backed up.</p>')
     + (bulkRunning ? '<p class="help">Keep this page open until the queue finishes.</p>' : '')
     + historyHtml();
@@ -5583,6 +5629,8 @@ function renderQueue() {
   page.scrollTop = top;
   if ($('keepOn')) $('keepOn').onclick = () => { powerAfterBackup = false; log('Power off after backup cancelled', 'ok'); renderQueue(); };
   if ($('clearHistory')) $('clearHistory').onclick = clearHistory;
+  if ($('stopQueue')) $('stopQueue').onclick = stopQueue;
+  if ($('clearQueue')) $('clearQueue').onclick = clearQueue;
   if ($('retryAll')) $('retryAll').onclick = () => retryBackups(failedItems);
   c.querySelectorAll('[data-retry]').forEach(b => { b.onclick = () => retryBackups([backupQueue[Number(b.dataset.retry)]]); });
 }
@@ -5616,6 +5664,7 @@ async function bulkBackup(dest, chosen) {
   updateBulkBar();
   renderTB();
   try {
+    await startQueue();
     await unmountIfNeeded();
     const cfg = await loadCloudConfigForAction();
     /* Check every destination first, so the bar knows the real total. */
@@ -5629,13 +5678,15 @@ async function bulkBackup(dest, chosen) {
     log('Backup started: ' + titles.length + ' game(s) to ' + (runs.map(r => BACKUP_NAMES[r[0]]).join(', ') || 'no destination'));
     backupQueue = [];
     for (const id of titles) for (const [d] of runs) backupQueue.push({ dest: d, id, name: gameName(id), state: 'waiting', fraction: 0, note: '' });
+    const list = backupQueue; /* Clear queue replaces backupQueue while this runs */
     const ok = {};
     const cloud = (runs.find(r => r[0] === 'cloud') || [])[1];
     /* The PS5 packages a game once and sends it to these at the same time. */
     const targets = runs.map(([d]) => d === 'cloud' ? (cloud.ftp ? 'ftp' : '') : d).filter(Boolean);
     for (let n = 0; n < titles.length && runs.length; n++) {
+      if (await stopAsked()) { cancelItems(list.slice(done)); break; }
       const id = titles[n];
-      const items = backupQueue.slice(done, done + runs.length);
+      const items = list.slice(done, done + runs.length);
       const msg = 'Game ' + (n + 1) + ' of ' + titles.length + ': ' + gameName(id);
       const step = part => {
         items.forEach(item => { if (item.state === 'running') item.fraction = part; });
@@ -5684,11 +5735,14 @@ async function bulkBackup(dest, chosen) {
       done += runs.length;
       renderQueue();
     }
+    const stopped = await stopAsked();
+    if (stopped === 2) backupQueue = [];
     for (const [d] of runs) log(BACKUP_NAMES[d] + ' finished: ' + (ok[d] || 0) + '/' + titles.length + ' game(s)', ok[d] === titles.length ? 'ok' : 'err');
-    outcome = { failed, total };
+    outcome = { failed, total, stopped: !!stopped };
     const problems = (failed ? failed + ' failed. ' : '') + (skipped.length ? 'Skipped: ' + skipped.map(d => BACKUP_NAMES[d]).join(', ') + '. ' : '');
-    showJob(problems ? 'Backup finished with problems' : 'Backup complete',
-      problems ? problems + 'See the terminal for details.' : titles.length + ' game(s) backed up',
+    showJob(done < total ? 'Backup stopped' : problems ? 'Backup finished with problems' : 'Backup complete',
+      done < total ? done / runs.length + ' of ' + titles.length + ' game(s) processed' + (failed ? ', ' + failed + ' failed' : '')
+        : problems ? problems + 'See the terminal for details.' : titles.length + ' game(s) backed up',
       total ? done / total : 0, problems ? 'err' : 'ok');
   } catch (e) {
     log('Backup failed: ' + e.message, 'err');
@@ -5725,6 +5779,7 @@ async function backupThenPowerOff() {
   if (!powerAfterBackup) return;
   powerAfterBackup = false;
   const why = !result || !result.total ? 'the backup did not run'
+    : result.stopped ? 'the queue was stopped'
     : result.failed ? result.failed + ' backup(s) failed' : '';
   if (why) {
     setPowerMessage('Not powered off: ' + why + '.');
@@ -5748,9 +5803,15 @@ async function retryBackups(items) {
   renderQueue();
   let failed = 0;
   try {
+    await startQueue();
     await unmountIfNeeded();
     const cfg = await loadCloudConfigForAction();
     for (let n = 0; n < items.length; n++) {
+      if (await stopAsked()) {
+        cancelItems(items.slice(n));
+        if (stopRequested === 2) backupQueue = [];
+        break;
+      }
       const item = items[n];
       const step = part => {
         item.fraction = part;
@@ -5775,7 +5836,8 @@ async function retryBackups(items) {
       }
       renderQueue();
     }
-    showJob(failed ? 'Retry finished with problems' : 'Retry complete', failed ? failed + ' still failing' : items.length + ' backup(s) done', 1, failed ? 'err' : 'ok');
+    showJob(stopRequested ? 'Retry stopped' : failed ? 'Retry finished with problems' : 'Retry complete',
+      failed ? failed + ' still failing' : items.filter(i => i.state === 'done').length + ' backup(s) done', 1, failed ? 'err' : 'ok');
   } catch (e) {
     log('Retry failed: ' + e.message, 'err');
   } finally {

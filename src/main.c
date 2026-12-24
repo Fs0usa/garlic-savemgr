@@ -4148,6 +4148,7 @@ void http_json(int sock, const char *json);
 static pthread_mutex_t g_history_mtx = PTHREAD_MUTEX_INITIALIZER;
 static char g_now_title[64];
 static int g_now_auto;
+static atomic_int g_queue_stop; /* asked from any browser: 1 stop, 2 stop and clear */
 
 /* The file's content, or NULL. */
 static char *read_small_file(const char *path, size_t *len) {
@@ -5517,8 +5518,8 @@ static void queue_send(int sock) {
     size_t cap = len + 512;
     char *json = malloc(cap);
     if (json) {
-        int n = snprintf(json, cap, "{\"job\":{\"title\":\"%s\",\"auto\":%s},\"age\":%lld,\"queue\":%s}",
-                         title, automatic ? "true" : "false", age < 0 ? 0 : age,
+        int n = snprintf(json, cap, "{\"stop\":%d,\"job\":{\"title\":\"%s\",\"auto\":%s},\"age\":%lld,\"queue\":%s}",
+                         atomic_load(&g_queue_stop), title, automatic ? "true" : "false", age < 0 ? 0 : age,
                          text && text[0] == '{' ? text : "null");
         home_send_json(sock, json, (size_t)n);
     }
@@ -5555,6 +5556,26 @@ static void shared_post(int sock, const char *url, char *iobuf, char *req, int n
         pthread_mutex_lock(&g_history_mtx);
         unlink(HISTORY_FILE);
         pthread_mutex_unlock(&g_history_mtx);
+        http_json(sock, "{\"ok\":true}");
+        return;
+    }
+    if (!strcmp(url, "/api/queue/start")) {
+        atomic_store(&g_queue_stop, 0);
+        http_json(sock, "{\"ok\":true}");
+        return;
+    }
+    if (!strcmp(url, "/api/queue/stop") || !strcmp(url, "/api/queue/stop?clear=1")) {
+        int clear = strchr(url, '?') != NULL;
+        atomic_store(&g_queue_stop, clear ? 2 : 1);
+        /* Clearing also forgets the automatic backups waiting to be repeated. */
+        DIR *dir = clear ? opendir(CLOUD_PENDING_DIR) : NULL;
+        for (struct dirent *e; dir && (e = readdir(dir));) {
+            char path[MAX_PATH_LEN];
+            snprintf(path, sizeof(path), CLOUD_PENDING_DIR "/%s", e->d_name);
+            if (e->d_name[0] != '.') unlink(path);
+        }
+        if (dir) closedir(dir);
+        logprintf("[PManager] Queue %s", clear ? "cleared" : "stop asked: the current game finishes first");
         http_json(sock, "{\"ok\":true}");
         return;
     }
@@ -6594,7 +6615,8 @@ static void cloud_send_pending(int sock) {
          return NULL;
      }
 
-     if (strcmp(method, "POST") == 0 && (strcmp(url, "/api/queue") == 0 || strcmp(url, "/api/log") == 0
+     if (strcmp(method, "POST") == 0 && (strcmp(url, "/api/queue") == 0 || strncmp(url, "/api/queue/", 11) == 0
+                                         || strcmp(url, "/api/log") == 0
                                          || strcmp(url, "/api/history/clear") == 0)) {
          char *iobuf = malloc(BUF_SIZE);
          if (iobuf) {

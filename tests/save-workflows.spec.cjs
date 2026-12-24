@@ -509,7 +509,7 @@ test('Back up all sends every game to cloud, USB and PS5 folder', async ({ page 
   await page.locator('nav .tab[data-tab="queue"]').click();
   await expect(page.locator('.queue-row')).toHaveCount(6);
   await expect(page.locator('.queue-row.done')).toHaveCount(6);
-  await page.getByRole('button', { name: 'Clear list' }).click();
+  await page.getByRole('button', { name: 'Clear queue' }).click();
   await expect(page.locator('.queue-row')).toHaveCount(0);
   /* one job per game, so its ZIP is built once */
   expect(calls).toEqual(['ftp,usb,local:PPSA00001', 'ftp,usb,local:PPSA00002']);
@@ -768,3 +768,22 @@ test('Another browser sees the same queue and history', async ({ page }) => {
   await expect(page.locator('.queue-row')).toContainText('the browser running it was closed');
   await expect(page.getByRole('button', { name: 'Retry all failed' })).toBeVisible();
 });
+
+for (const [button, rows] of [['Stop queue', 2], ['Clear queue', 0]]) {
+  test(button + ' lets the current game finish and starts no other', async ({ page }) => {
+    const calls = [];
+    let running = true, stop = 0;
+    await openBackups(page, [], calls);
+    await page.route('**/api/queue', route => json(route, { stop, queue: null }));
+    await page.route('**/api/queue/stop*', route => { stop = route.request().url().includes('clear') ? 2 : 1; return json(route, { ok: true }); });
+    await page.route('**/api/cloud/status', route => json(route, { running, last_ok: true, progress: 40 }));
+    await page.locator('#bkLocal').click();
+    await page.locator('nav .tab[data-tab="queue"]').click();
+    await page.getByRole('button', { name: button }).click();
+    running = false;
+    await expect(page.locator('#jobTitle')).toHaveText('Backup stopped');
+    await expect(page.locator('.queue-row')).toHaveCount(rows);
+    if (rows) await expect(page.locator('.queue-row.cancelled')).toContainText('Queue stopped');
+    expect(calls).toEqual(['local:PPSA00001']);
+  });
+}

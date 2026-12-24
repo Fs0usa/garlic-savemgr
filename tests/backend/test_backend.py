@@ -565,6 +565,17 @@ class BackendTest(unittest.TestCase):
             self.assertIn("error", self.post(path, b'{"items":[]}', {}), path)
         self.assertIsNone(api("/api/queue")["queue"])
 
+    def test_stopping_and_clearing_the_queue_is_shared(self):
+        self.assertEqual(api("/api/queue")["stop"], 0)
+        self.assertEqual(self.post("/api/queue/stop", b""), {"ok": True})
+        self.assertEqual(api("/api/queue")["stop"], 1)
+        self.post("/api/queue/stop?clear=1", b"")
+        self.assertEqual(api("/api/queue")["stop"], 2)
+        self.post("/api/queue/start", b"")
+        self.assertEqual(api("/api/queue")["stop"], 0)
+        self.assertIn("error", self.post("/api/queue/stop", b"", {}))
+        self.assertEqual(api("/api/queue")["stop"], 0)
+
     def test_browser_messages_appear_in_the_shared_log(self):
         self.post("/api/log", b"first line 100%s\nsecond line")
         log = str(call("/api/log"))
