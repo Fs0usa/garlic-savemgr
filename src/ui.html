@@ -536,18 +536,26 @@
     .widget h2 { font-size: 16px; overflow-wrap: anywhere }
     .widget p, .home .help { font-size: 12px; line-height: 1.6; color: var(--dm) }
     .widget .btn, .widget .dlnk { margin-top: auto }
-    .link-form, .payload-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
+    .link-form, .payload-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
     .link-form { margin-top: 16px }
     .home input { min-height: 44px; padding: 0 12px; background: var(--bg); border: 1px solid var(--btn-bd); border-radius: 12px; color: var(--tx) }
     .home input[type=number] { width: 110px }
-    .payloads { margin-top: 10px; border: 1px solid var(--bd); border-radius: 16px; background: var(--s1); padding: 4px 16px }
-    .payloads > .help { padding: 14px 0 }
-    .payload-row { padding: 12px 0; border-bottom: 1px solid var(--bd) }
-    .payload-row:last-child { border-bottom: 0 }
-    .payload-name { flex: 1; min-width: 160px; overflow-wrap: anywhere }
-    .payload-name small { display: block; font-size: 11px; color: var(--dm) }
+    .payloads { margin-top: 10px }
+    .payload-actions { margin-top: auto }
+    .payload-actions .btn { margin-top: 0 }
     .home .dlnk { margin-top: 0 }
 
+    .queue-page { flex: 1; min-height: 0; overflow: auto; padding: 20px 24px }
+    .queue-page .cat-actions { margin: 0 0 14px }
+    .queue-page .help { font-size: 12px; color: var(--dm); margin-top: 14px }
+    .queue-row { margin-bottom: 12px; padding: 16px 18px; border: 1px solid var(--bd); border-radius: 16px; background: var(--s1) }
+    .queue-head { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; overflow-wrap: anywhere }
+    .queue-head span { flex: none; font-size: 12px; color: var(--dm) }
+    .queue-track { height: 8px; margin: 10px 0 8px; border-radius: 4px; background: var(--btn); overflow: hidden }
+    .queue-track div { height: 100%; background: var(--ac) }
+    .queue-row.done .queue-track div { background: #3fbf7f }
+    .queue-row.failed { border-color: #a54a4a }
+    .queue-row small { display: block; font-size: 11px; color: var(--dm); overflow-wrap: anywhere }
     .logw[hidden] { display: none }
     .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
     .logs-page .cat-actions { margin-top: 0 }
@@ -599,6 +607,7 @@
   <button class="tab" data-tab="encrypt" onclick="switchTab('encrypt')"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Encrypt</span></button>
   <button class="tab" data-tab="resign" onclick="switchTab('resign')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="M13 7l4 4"/></svg><span>Resign</span></button>
   <button class="tab" data-tab="import" onclick="switchTab('import')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg><span>Import</span></button>
+  <button class="tab" data-tab="queue" onclick="switchTab('queue')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg><span>Queue</span></button>
   <button class="tab" data-tab="logs" onclick="switchTab('logs')"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg><span>Logs</span></button>
   <button class="tab" data-tab="settings" onclick="switchTab('settings')"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg><span>Settings</span></button>
   <span class="spacer"></span>
@@ -1062,7 +1071,7 @@ const HOME_CARDS = [
   { id: 'saves', title: 'Saves', hint: 'Browse, download and manage saves', action: 'Open saves', run: "switchTab('browse')" },
   { id: 'settings', title: 'PManager settings', hint: 'Backup destinations and automatic backup', action: 'Open settings', run: "switchTab('settings')" }
 ];
-let homeConfig = { hidden: [], links: [], ports: {} };
+let homeConfig = { hidden: [], links: [], ports: {}, hiddenPayloads: [] };
 let homeEditing = false;
 let homePayloads = null; /* null until Payload Manager has answered */
 
@@ -1081,7 +1090,8 @@ async function loadHome() {
     homeConfig = {
       hidden: Array.isArray(d.hidden) ? d.hidden : [],
       links: Array.isArray(d.links) ? d.links : [],
-      ports: d.ports && typeof d.ports === 'object' ? d.ports : {}
+      ports: d.ports && typeof d.ports === 'object' ? d.ports : {},
+      hiddenPayloads: Array.isArray(d.hiddenPayloads) ? d.hiddenPayloads : []
     };
   } catch (e) {}
   if (tab === 'home') renderHome();
@@ -1100,12 +1110,29 @@ async function saveHome() {
   }
 }
 
+/* Payload Manager never stops payloads, so launching twice starts two copies. */
+async function launchPayload(payload, button) {
+  if (!await showConfirmModal('Launch ' + esc(payload.name) + '?<br>If it is already running, this starts a second copy.', 'Launch')) return;
+  button.disabled = true;
+  try {
+    const r = await fetch('/api/pldmgr/launch?slot=' + encodeURIComponent(payload.slot), {
+      method: 'POST', headers: { 'X-PManager-Request': '1' }
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.message || d.error || 'Launch failed');
+    log(payload.name + ' launched', 'ok');
+  } catch (e) {
+    log('Could not launch ' + payload.name + ': ' + e.message, 'err');
+  }
+  button.disabled = false;
+}
+
 async function loadHomePayloads() {
   try {
     const d = await (await fetch('/api/pldmgr/payloads')).json();
     if (!Array.isArray(d.items)) throw new Error('unavailable');
     const file = path => String(path).split('/').pop();
-    homePayloads = d.items.map(p => ({ key: p.id || p.filename, name: p.name || p.filename, detail: p.version || p.filename }))
+    homePayloads = d.items.map(p => ({ slot: p.slot, key: p.id || p.filename, name: p.name || p.filename, detail: p.version || p.filename }))
       .concat((d.usb || []).map(path => ({ key: file(path), name: file(path), detail: 'On USB' })));
   } catch (e) {
     homePayloads = false;
@@ -1113,8 +1140,8 @@ async function loadHomePayloads() {
   if (tab === 'home') renderHome();
 }
 
-function homeCard(title, hint, body) {
-  return '<section class="widget"><h2>' + esc(title) + '</h2><p>' + esc(hint) + '</p>' + body + '</section>';
+function homeCard(title, hint, body, extra) {
+  return '<section class="widget' + (extra ? ' ' + extra : '') + '"><h2>' + esc(title) + '</h2><p>' + esc(hint) + '</p>' + body + '</section>';
 }
 
 function openLink(port, label) {
@@ -1139,12 +1166,22 @@ function homePayloadsHtml() {
   if (homePayloads === null) return '<p class="help">Asking Payload Manager...</p>';
   if (!homePayloads) return '<p class="help">Payload Manager did not answer on port 8084. Start it on the PS5, then press Refresh.</p>';
   if (!homePayloads.length) return '<p class="help">Payload Manager has no payloads yet.</p>';
-  return homePayloads.map((p, i) => {
+  const hidden = key => homeConfig.hiddenPayloads.includes(key);
+  const count = homePayloads.filter(p => hidden(p.key)).length;
+  const note = count && !homeEditing
+    ? '<p class="help">' + count + ' hidden. Press "Hide or show" to bring them back.</p>' : '';
+  const cards = homePayloads.map((p, i) => {
+    if (hidden(p.key) && !homeEditing) return '';
     const port = validPort(homeConfig.ports[p.key]);
-    return '<div class="payload-row"><div class="payload-name"><strong>' + esc(p.name) + '</strong><small>' + esc(p.detail) + '</small></div>'
+    const body = '<div class="payload-actions">'
       + '<input type="number" min="1" max="65535" placeholder="Port" aria-label="Port for ' + esc(p.name) + '" data-port="' + i + '" value="' + (port || '') + '">'
-      + (port ? openLink(port, 'Open') : '<button type="button" class="btn" disabled>Open</button>') + '</div>';
+      + (port ? openLink(port, 'Open') : '')
+      + (p.slot ? '<button type="button" class="btn grn" data-launch="' + i + '" aria-label="Launch ' + esc(p.name) + '">Launch</button>' : '')
+      + (homeEditing ? '<button type="button" class="btn" data-payload="' + i + '" aria-label="' + (hidden(p.key) ? 'Show ' : 'Hide ') + esc(p.name) + '">'
+        + (hidden(p.key) ? 'Show' : 'Hide') + '</button>' : '') + '</div>';
+    return homeCard(p.name, p.detail, body, 'payload-card');
   }).join('');
+  return (cards ? '<div class="widgets">' + cards + '</div>' : '') + note;
 }
 
 function renderHome() {
@@ -1158,11 +1195,19 @@ function renderHome() {
         + '<input type="number" id="linkPort" placeholder="Port" aria-label="Port" min="1" max="65535" required>'
         + '<button type="submit" class="btn grn">Add shortcut</button></form>'
       : '')
-    + '<div class="home-head"><h3>Payloads</h3><button type="button" class="btn" id="payloadRefresh">Refresh</button></div>'
-    + '<p class="help">From Payload Manager. Nothing is loaded from here: type the port of a payload\'s web page to open it.</p>'
+    + '<div class="home-head"><h3>Payloads</h3><span><button type="button" class="btn" id="payloadEdit">' + (homeEditing ? 'Done' : 'Hide or show') + '</button> '
+    + '<button type="button" class="btn" id="payloadRefresh">Refresh</button></span></div>'
+    + '<p class="help">From Payload Manager. Launch starts a payload. To open its web page, type its port.</p>'
     + '<div class="payloads">' + homePayloadsHtml() + '</div></div>';
 
-  $('homeEdit').onclick = () => { homeEditing = !homeEditing; renderHome(); };
+  $('homeEdit').onclick = $('payloadEdit').onclick = () => { homeEditing = !homeEditing; renderHome(); };
+  c.querySelectorAll('[data-launch]').forEach(b => { b.onclick = () => launchPayload(homePayloads[Number(b.dataset.launch)], b); });
+  c.querySelectorAll('[data-payload]').forEach(b => { b.onclick = () => {
+    const key = homePayloads[Number(b.dataset.payload)].key;
+    const list = homeConfig.hiddenPayloads;
+    homeConfig.hiddenPayloads = list.includes(key) ? list.filter(x => x !== key) : list.concat(key);
+    saveHome(); renderHome();
+  }; });
   $('payloadRefresh').onclick = () => { homePayloads = null; renderHome(); loadHomePayloads(); };
   c.querySelectorAll('[data-toggle]').forEach(b => { b.onclick = () => {
     const id = b.dataset.toggle;
@@ -1367,7 +1412,11 @@ function renderCt() {
   const c = $('ct');
 
   document.querySelector('.logw').hidden = tab === 'logs';
-  if (tab === 'logs') {
+  if (tab === 'queue') {
+    renderQueue();
+    pollQueue();
+
+  } else if (tab === 'logs') {
     renderLogs();
 
   } else if (tab === 'home') {
@@ -4843,6 +4892,44 @@ async function prepareBackup(dest, cfg) {
   };
 }
 
+/* ── Queue page ────────────────────────────────────── */
+/* One entry per game and destination of the last backup started here. */
+let backupQueue = [];
+let ps5Job = null; /* what the PS5 itself reports, e.g. an automatic backup */
+let queuePoll = 0;
+
+const QUEUE_STATES = { waiting: 'Waiting', running: 'Running', done: 'Done', failed: 'Failed' };
+
+function queueRowHtml(title, detail, state, fraction) {
+  const pct = Math.round(Math.min(1, Math.max(0, fraction)) * 100);
+  return '<div class="queue-row ' + state + '"><div class="queue-head"><strong>' + esc(title) + '</strong><span>'
+    + QUEUE_STATES[state] + ' · ' + pct + '%</span></div>'
+    + '<div class="queue-track" role="progressbar" aria-label="' + esc(title) + '" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">'
+    + '<div style="width:' + pct + '%"></div></div><small>' + esc(detail) + '</small></div>';
+}
+
+function renderQueue() {
+  if (tab !== 'queue') return;
+  const c = $('ct');
+  c.className = 'ct';
+  const mine = backupQueue.map(q => queueRowHtml(q.name, BACKUP_NAMES[q.dest] + (q.note ? ': ' + q.note : ''), q.state, q.fraction)).join('');
+  const other = !bulkRunning && ps5Job && ps5Job.running
+    ? queueRowHtml(ps5Job.active || 'Backup', 'Started by the PS5 or another browser', 'running', (ps5Job.progress || 0) / 100) : '';
+  const finished = backupQueue.some(q => q.state === 'done' || q.state === 'failed');
+  c.innerHTML = '<div class="queue-page">'
+    + (finished && !bulkRunning ? '<div class="cat-actions"><button type="button" class="btn" onclick="backupQueue = []; renderQueue()">Clear list</button></div>' : '')
+    + (other + mine || '<p class="help">Nothing is being backed up.</p>')
+    + (bulkRunning ? '<p class="help">Keep this page open until the queue finishes.</p>' : '') + '</div>';
+}
+
+async function pollQueue() {
+  clearTimeout(queuePoll);
+  if (tab !== 'queue') return;
+  try { ps5Job = await (await fetch('/api/cloud/status')).json(); } catch (e) { ps5Job = null; }
+  renderQueue();
+  queuePoll = setTimeout(pollQueue, 2000);
+}
+
 async function bulkBackup(dest) {
   if (bsy || bulkRunning || cloudBusy) return;
   const titles = actionTitles();
@@ -4862,17 +4949,26 @@ async function bulkBackup(dest) {
     }
     const total = runs.length * titles.length;
     let done = 0, failed = 0;
+    backupQueue = [];
+    for (const [d] of runs) for (const id of titles) backupQueue.push({ dest: d, id, name: gameName(id), state: 'waiting', fraction: 0, note: '' });
     for (const [d, run] of runs) {
       let ok = 0;
       for (let n = 0; n < titles.length; n++) {
         const id = titles[n];
         const msg = 'Game ' + (n + 1) + ' of ' + titles.length + ': ' + gameName(id);
-        const step = part => showJob(BACKUP_NAMES[d], msg, (done + part) / total);
+        const item = backupQueue[done];
+        item.state = 'running';
+        const step = part => {
+          item.fraction = part;
+          showJob(BACKUP_NAMES[d], msg, (done + part) / total);
+          renderQueue();
+        };
         step(0);
         log(BACKUP_NAMES[d] + ': ' + id + '...');
-        try { await run(id, step); ok++; }
-        catch (e) { failed++; log(BACKUP_NAMES[d] + ' failed for ' + id + ': ' + e.message, 'err'); }
+        try { await run(id, step); ok++; item.state = 'done'; item.fraction = 1; }
+        catch (e) { failed++; item.state = 'failed'; item.note = e.message; log(BACKUP_NAMES[d] + ' failed for ' + id + ': ' + e.message, 'err'); }
         done++;
+        renderQueue();
       }
       log(BACKUP_NAMES[d] + ' finished: ' + ok + '/' + titles.length + ' game(s)', ok === titles.length ? 'ok' : 'err');
     }

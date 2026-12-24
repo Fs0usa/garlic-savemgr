@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import unittest
 import urllib.request
 import zipfile
@@ -254,6 +255,59 @@ class BackendTest(unittest.TestCase):
         self.configure(server, password=shown)
         self.assertTrue(self.backup("ftp")["last_ok"])
         self.assertEqual(server.logins[-1], ("user0", "secret"))
+
+    def test_home_ports_and_hidden_payloads_survive_a_restart(self):
+        layout = {"hidden": [], "links": [{"name": "Web", "port": 8080}],
+                  "ports": {"ftpsrv": 2121}, "hiddenPayloads": ["websrv"]}
+        self.assertEqual(api("/api/home", layout), {"ok": True})
+        new = self.start()
+        self.assertEqual(self.processes[0].wait(timeout=30), 0)
+        self.assertIsNone(new.poll())
+        self.assertEqual(wait_for(lambda: api("/api/home"), "the new copy to listen"), layout)
+
+    # ── launching through Payload Manager ───────────────────────
+
+    def payload_manager(self, reply):
+        seen = []
+        server = socket.create_server(("127.0.0.1", 8084))
+
+        def close():
+            server.shutdown(socket.SHUT_RDWR)  # wakes accept(), which frees the port
+            server.close()
+
+        self.servers.append(types.SimpleNamespace(close=close))
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = server.accept()
+                except OSError:
+                    return
+                with conn:
+                    seen.append(conn.recv(4096).decode())
+                    conn.sendall(("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + json.dumps(reply)).encode())
+
+        threading.Thread(target=serve, daemon=True).start()
+        return seen
+
+    def launch(self, slot, headers):
+        request = urllib.request.Request(f"{BASE}/api/pldmgr/launch?slot={slot}", data=b"",
+                                         method="POST", headers=headers)
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    def test_launch_is_passed_to_payload_manager(self):
+        seen = self.payload_manager({"ok": True})
+        self.assertEqual(self.launch("repo%2Fftpsrv%401a", {"X-PManager-Request": "1"}), {"ok": True})
+        self.assertTrue(seen[0].startswith("POST /api/v1/launch?slot=repo/ftpsrv@1a HTTP/1.0\r\n"), seen[0])
+        self.assertIn("\r\nX-PLDMGR-Request: 1\r\n", seen[0])
+
+    def test_launch_refuses_other_websites_and_header_injection(self):
+        seen = self.payload_manager({"ok": True})
+        self.assertFalse(self.launch("repo%2Fx", {})["ok"])
+        self.assertEqual(seen, [])
+        self.launch("a%0D%0AEvil%3A%201", {"X-PManager-Request": "1"})
+        self.assertNotIn("\r\nEvil", seen[0])
 
     # ── automatic backup when a game closes ─────────────────────
 

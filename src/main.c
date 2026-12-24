@@ -4747,6 +4747,46 @@ static void home_handle_post(int sock, char *iobuf, char *req, int n) {
     free(body);
 }
 
+/* Starts an installed payload through Payload Manager's API, which only accepts
+ * other payloads, not web pages from other ports. */
+static void home_launch_payload(int sock, const char *url, const char *req) {
+    /* Other websites cannot send this header: our preflight does not allow it. */
+    if (!strcasestr(req, "\r\nX-PManager-Request: 1")) {
+        http_json(sock, "{\"ok\":false,\"message\":\"Request refused\"}");
+        return;
+    }
+    char slot[256] = {0}, encoded[768], rq[1024], reply[4096], err[128] = {0};
+    const char *p = strstr(url, "slot=");
+    if (p) url_param_decode(p + 5, slot, sizeof(slot));
+    if (!slot[0]) { http_json(sock, "{\"ok\":false,\"message\":\"Missing payload\"}"); return; }
+    size_t n = 0;
+    for (const unsigned char *c = (const unsigned char *)slot; *c; c++) {
+        if (isalnum(*c) || strchr("-._/@", *c)) encoded[n++] = (char)*c;
+        else n += (size_t)snprintf(encoded + n, 4, "%%%02X", *c);
+    }
+    encoded[n] = 0;
+
+    int fd = tcp_connect_host("127.0.0.1", PLDMGR_PORT, err, sizeof(err));
+    if (fd < 0) { http_json(sock, "{\"ok\":false,\"message\":\"Payload Manager did not answer\"}"); return; }
+    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    snprintf(rq, sizeof(rq), "POST /api/v1/launch?slot=%s HTTP/1.0\r\nHost: 127.0.0.1:8084\r\n"
+             "X-PLDMGR-Request: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", encoded);
+    size_t got = 0;
+    if (send_all_fd(fd, rq, strlen(rq)) == 0) {
+        while (got < sizeof(reply) - 1) {
+            ssize_t r = recv(fd, reply + got, sizeof(reply) - 1 - got, 0);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+    }
+    close(fd);
+    reply[got] = 0;
+    char *body = strstr(reply, "\r\n\r\n");
+    if (body && body[4] == '{') home_send_json(sock, body + 4, got - (size_t)(body + 4 - reply));
+    else http_json(sock, "{\"ok\":false,\"message\":\"Payload Manager gave no answer to the launch\"}");
+}
+
 /* Reads Payload Manager's list on this console. The browser cannot: Payload
  * Manager only allows pages served from its own port. Read-only. */
 static void home_send_payloads(int sock) {
@@ -5384,6 +5424,12 @@ static void home_send_payloads(int sock) {
              home_handle_post(sock, iobuf, req, n);
              free(iobuf);
          }
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "POST") == 0 && strncmp(url, "/api/pldmgr/launch", 18) == 0) {
+         home_launch_payload(sock, url, req);
          close(sock);
          return NULL;
      }

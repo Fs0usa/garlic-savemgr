@@ -506,6 +506,11 @@ test('Back up all sends every game to cloud, USB and PS5 folder', async ({ page 
   await expect(page.locator('#log')).toContainText('Local backup finished: 2/2', { timeout: 20000 });
   await expect(page.locator('#jobbar')).toContainText('Backup complete');
   await expect(page.locator('#jobPct')).toHaveText('100%');
+  await page.locator('nav .tab[data-tab="queue"]').click();
+  await expect(page.locator('.queue-row')).toHaveCount(6);
+  await expect(page.locator('.queue-row.done')).toHaveCount(6);
+  await page.getByRole('button', { name: 'Clear list' }).click();
+  await expect(page.locator('.queue-row')).toHaveCount(0);
   expect(calls).toEqual(['ftp:PPSA00001', 'ftp:PPSA00002', 'usb:PPSA00001', 'usb:PPSA00002',
     'local:PPSA00001', 'local:PPSA00002']);
 });
@@ -549,7 +554,7 @@ test('several FTP servers are saved, and filling one needs no enable switch', as
   expect(saved.backup_targets.ftp.enabled).toBe(true);
 });
 
-test('Home saves shortcuts and opens payload ports without loading anything', async ({ page }) => {
+test('Home saves shortcuts and opens payload ports without launching anything', async ({ page }) => {
   let saved = null;
   const requests = [];
   page.on('request', r => requests.push(new URL(r.url()).pathname));
@@ -561,10 +566,11 @@ test('Home saves shortcuts and opens payload ports without loading anything', as
     '/api/pldmgr/payloads': route => json(route, { items: [{ id: 'ftpsrv', name: 'FTP server', version: '1.2', filename: 'ftpsrv.elf' }], usb: [] }),
   });
   await page.evaluate(() => loadHome());
-  await expect(page.locator('.payload-row')).toContainText('FTP server');
+  await expect(page.locator('.payload-card')).toContainText('FTP server');
+  await expect(page.locator('.payload-card').getByText('Open', { exact: true })).toHaveCount(0);
   await page.getByRole('spinbutton', { name: 'Port for FTP server' }).fill('2121');
   await page.getByRole('spinbutton', { name: 'Port for FTP server' }).blur();
-  await expect(page.locator('.payload-row a')).toHaveAttribute('href', 'http://savemgr.local:2121/');
+  await expect(page.locator('.payload-card a')).toHaveAttribute('href', 'http://savemgr.local:2121/');
   await page.locator('#homeEdit').click();
   await page.locator('#linkName').fill('Web manager');
   await page.locator('#linkPort').fill('8080');
@@ -572,6 +578,30 @@ test('Home saves shortcuts and opens payload ports without loading anything', as
   await expect.poll(() => saved && saved.links).toEqual([{ name: 'Web manager', port: 8080 }]);
   expect(saved.ports).toEqual({ ftpsrv: 2121 });
   expect(requests.filter(p => /\/(load|launch)/i.test(p))).toEqual([]);
+  await page.getByRole('button', { name: 'Hide FTP server' }).click();
+  await expect.poll(() => saved.hiddenPayloads).toEqual(['ftpsrv']);
+  await page.locator('#payloadEdit').click();
+  await expect(page.locator('.payload-card')).toHaveCount(0);
+  await expect(page.locator('.payloads')).toContainText('1 hidden');
+  await page.locator('#payloadEdit').click();
+  await page.getByRole('button', { name: 'Show FTP server' }).click();
+  await expect.poll(() => saved.hiddenPayloads).toEqual([]);
+});
+
+test('Launch asks first and then starts the chosen payload', async ({ page }) => {
+  const launched = [];
+  await openApp(page, {
+    '/api/pldmgr/payloads': route => json(route, { items: [{ slot: 'repo/ftpsrv@1a', id: 'ftpsrv', name: 'FTP server', filename: 'ftpsrv.elf' }] }),
+    '/api/pldmgr/launch': route => { launched.push(route.request().url().split('?')[1]); return json(route, { ok: true }); },
+  });
+  await page.evaluate(() => loadHome());
+  await page.getByRole('button', { name: 'Launch FTP server' }).click();
+  await page.locator('#cmNo').click();
+  expect(launched).toEqual([]);
+  await page.getByRole('button', { name: 'Launch FTP server' }).click();
+  await page.locator('#cmYes').click();
+  await expect(page.locator('#log')).toContainText('FTP server launched');
+  expect(launched).toEqual(['slot=repo%2Fftpsrv%401a']);
 });
 
 test('Logs page shows both logs, copies them and downloads a txt file', async ({ page }) => {
