@@ -3385,13 +3385,24 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
         return -1;
     }
     ssize_t nr;
+    struct stat staged;
+    long long total = fstat(fd, &staged) == 0 ? (long long)staged.st_size : 0, sent = 0;
+    int reported = 0;
     while ((nr = read(fd, iobuf, BUF_SIZE)) > 0) {
         if (send_all_fd(data_sock, iobuf, (size_t)nr) < 0) {
             close(fd);
             close(data_sock);
             ftp_close(&ftp);
-            snprintf(err, err_sz, "Failed while streaming staged ZIP to FTP");
+            snprintf(err, err_sz, "Failed while streaming staged ZIP to FTP after %lld of %lld bytes (errno %d: %s)",
+                     sent, total, errno, strerror(errno));
             return -1;
+        }
+        sent += nr;
+        /* a line each quarter, for large files */
+        if (total >= 32 * 1048576 && sent * 4 / total > reported && sent < total) {
+            reported = (int)(sent * 4 / total);
+            logprintf("[PManager] FTP %s: %d%% of %.1f MB sent", cfg->ftp.host, reported * 25,
+                      (double)total / 1048576.0);
         }
     }
     close(fd);
@@ -4519,6 +4530,10 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
          free(job);
          return NULL;
      }
+     logprintf("[PManager] Backup job started: %s, %s%s%s",
+               job->is_title ? job->title_id : job->save.title_id,
+               job->auto_job ? "automatic" : "requested in the browser",
+               job->target[0] ? ", destination " : "", job->target);
      /* A destination chosen by hand works without the automatic-backup switch. */
      if (!cfg.enabled && !job->target[0]) {
          cloud_set_done(0, "Cloud backup is disabled in config", NULL);
@@ -4700,10 +4715,16 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
             ret = -1;
         } else if (need_zip) {
             cloud_set_step(30, "Packaging backup ZIP", remote_full);
+            logprintf("[PManager] Packaging %d file(s) into %s", upload_nfiles, remote_name);
+            time_t packaging_started = time(NULL);
             if (cloud_stage_zip_file(remote_name, upload_files, upload_nfiles, iobuf,
                                      stage_path, sizeof(stage_path), err, sizeof(err)) < 0) {
                 ret = -1;
             }
+            struct stat staged;
+            if (stage_path[0] && stat(stage_path, &staged) == 0)
+                logprintf("[PManager] ZIP ready: %.1f MB in %lld s", (double)staged.st_size / 1048576.0,
+                          (long long)(time(NULL) - packaging_started));
         }
 
         failed[0] = stage_path[0] || !need_zip ? 0 : failed[0];
@@ -4732,6 +4753,7 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
             target_done++;
             int ok;
             for (int attempt = 1;; attempt++) {
+                logprintf("[PManager] Upload of %s to the PS5 folder (%s) started, attempt %d", target_title, cfg.targets.local.path, attempt);
                 target_err[0] = 0;
                 errno = 0;
                 ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.local.path,
@@ -4746,6 +4768,7 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                          "%slocal:%s", all_paths[0] ? "; " : "", target_path);
                 bk_mark("local", target_title);
+                logprintf("[PManager] Upload of %s to the PS5 folder done: %s", target_title, target_path);
                 us_record(key_local, fingerprint, target_path);
             } else {
                 fail_count++;
@@ -4764,6 +4787,7 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
             target_done++;
             int ok;
             for (int attempt = 1;; attempt++) {
+                logprintf("[PManager] Upload of %s to USB (%s) started, attempt %d", target_title, cfg.targets.usb.path, attempt);
                 target_err[0] = 0;
                 errno = 0;
                 ok = cloud_copy_staged_zip_target(stage_path, cfg.targets.usb.path,
@@ -4778,6 +4802,7 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                          "%susb:%s", all_paths[0] ? "; " : "", target_path);
                 bk_mark("usb", target_title);
+                logprintf("[PManager] Upload of %s to USB done: %s", target_title, target_path);
                 us_record(key_usb, fingerprint, target_path);
             } else {
                 fail_count++;
@@ -4800,6 +4825,7 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
             snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
             int ok;
             for (int attempt = 1;; attempt++) {
+                logprintf("[PManager] Upload of %s to FTP (%s) started, attempt %d", target_title, cfg.ftp.host, attempt);
                 target_err[0] = 0;
                 errno = 0;
                 ok = cloud_upload_zip_file(&cfg, remote_dir, remote_name, stage_path,
@@ -4818,6 +4844,7 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
                 char place[400];
                 snprintf(place, sizeof(place), "ftp:%s:%d:%s", cfg.ftp.host, cfg.ftp.port, cfg.ftp.user);
                 bk_mark(place, target_title);
+                logprintf("[PManager] Upload of %s to FTP %s done: %s", target_title, cfg.ftp.host, remote_full);
                 us_record(key_ftp[f], fingerprint, remote_full);
             } else {
                 fail_count++;

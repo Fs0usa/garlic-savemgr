@@ -490,6 +490,15 @@ class BackendTest(unittest.TestCase):
 
     # ── logs ────────────────────────────────────────────────────
 
+    def test_log_follows_a_backup_from_start_to_finish(self):
+        self.configure(self.ftp())
+        self.backup("ftp")
+        log = str(call("/api/log"))
+        for text in (f"Backup job started: {TITLE}", "Packaging 2 file(s)", "ZIP ready:",
+                     f"Upload of {TITLE} to FTP (127.0.0.1) started, attempt 1",
+                     f"Upload of {TITLE} to FTP 127.0.0.1 done", "backup job finished"):
+            self.assertIn(text, log)
+
     def test_log_explains_a_failed_backup_and_survives_a_restart(self):
         server = self.ftp(fail=True)
         self.configure(server)

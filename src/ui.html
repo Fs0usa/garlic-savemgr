@@ -576,6 +576,8 @@
     .modal label { display: block; font-size: 12px; color: var(--dm) }
     .modal input { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding: 0 12px; background: var(--bg); border: 1px solid var(--btn-bd); border-radius: 12px; color: var(--tx) }
     .modal .help { font-size: 11px; color: var(--dm); margin: 8px 0 14px; word-break: normal; overflow-wrap: break-word }
+    .power-actions { display: flex; flex-wrap: wrap; gap: 10px }
+    .power-after { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; padding: 12px 16px; border: 1px solid var(--ac); border-radius: 14px; font-size: 13px }
     .logw[hidden] { display: none }
     .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
     .logs-page .cat-actions { margin-top: 0 }
@@ -759,10 +761,18 @@ function allLogsText() {
 
 function showLogText() {
   const box = $('allLogs');
-  if (box) box.textContent = allLogsText();
+  if (!box) return;
+  const text = allLogsText();
+  if (box.textContent === text) return;
+  const top = box.scrollTop;
+  box.textContent = text;
+  box.scrollTop = top;
 }
 
+let logPoll = 0;
 async function loadConsoleLog() {
+  clearTimeout(logPoll);
+  if (tab === 'logs') logPoll = setTimeout(loadConsoleLog, 3000);
   try {
     const r = await fetch('/api/log');
     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1327,9 +1337,11 @@ function renderHome() {
     + '<p class="help">From Payload Manager. Launch starts a payload. To open its web page, set its port with the gear.</p>'
     + '<div class="payloads">' + homePayloadsHtml() + '</div>'
     + '<div class="home-head"><h3>Console</h3></div>'
-    + '<button type="button" class="btn red" id="powerOff">Power off PS5</button>'
+    + '<div class="power-actions"><button type="button" class="btn outline" id="backupPowerOff">Back up all, then power off</button>'
+    + '<button type="button" class="btn red" id="powerOff">Power off PS5</button></div>'
     + '<p class="help" id="powerStatus" role="status">' + esc(powerMessage) + '</p></div>';
   $('powerOff').onclick = askPowerOff;
+  $('backupPowerOff').onclick = askBackupAndPowerOff;
 
   $('homeEdit').onclick = $('payloadEdit').onclick = () => { homeEditing = !homeEditing; renderHome(); };
   c.querySelectorAll('[data-launch]').forEach(b => { b.onclick = () => launchPayload(homePayloads[Number(b.dataset.launch)], b); });
@@ -5448,12 +5460,24 @@ function renderQueue() {
   const other = !bulkRunning && ps5Job && ps5Job.running
     ? queueRowHtml(ps5Job.active || 'Backup', 'Started by the PS5 or another browser', 'running', (ps5Job.progress || 0) / 100) : '';
   const finished = backupQueue.some(q => q.state === 'done' || q.state === 'failed');
-  c.innerHTML = '<div class="queue-page">'
+  let page = c.querySelector('.queue-page');
+  if (!page) {
+    c.innerHTML = '<div class="queue-page"></div>';
+    page = c.firstElementChild;
+  }
+  const html = (powerAfterBackup ? '<div class="power-after" role="status"><span>The PS5 powers off when these backups finish without errors.</span>'
+      + '<button type="button" class="btn" id="keepOn">Do not power off</button></div>' : '')
     + (finished && !bulkRunning ? '<div class="cat-actions">'
       + (failedItems.length ? '<button type="button" class="btn grn" id="retryAll">Retry all failed</button> ' : '')
       + '<button type="button" class="btn" onclick="backupQueue = []; renderQueue()">Clear list</button></div>' : '')
     + (other + mine + later || '<p class="help">Nothing is being backed up.</p>')
-    + (bulkRunning ? '<p class="help">Keep this page open until the queue finishes.</p>' : '') + '</div>';
+    + (bulkRunning ? '<p class="help">Keep this page open until the queue finishes.</p>' : '');
+  /* Redrawing only on a change, and keeping the position, lets the list be scrolled. */
+  if (page.lastHtml === html) return;
+  const top = page.scrollTop;
+  page.innerHTML = page.lastHtml = html;
+  page.scrollTop = top;
+  if ($('keepOn')) $('keepOn').onclick = () => { powerAfterBackup = false; log('Power off after backup cancelled', 'ok'); renderQueue(); };
   if ($('retryAll')) $('retryAll').onclick = () => retryBackups(failedItems);
   c.querySelectorAll('[data-retry]').forEach(b => { b.onclick = () => retryBackups([backupQueue[Number(b.dataset.retry)]]); });
 }
@@ -5467,10 +5491,12 @@ async function pollQueue() {
   queuePoll = setTimeout(pollQueue, 2000);
 }
 
-async function bulkBackup(dest) {
-  if (bsy || bulkRunning || cloudBusy) return;
-  const titles = actionTitles();
-  if (!titles.length) return;
+/* Returns how it went, or null when it could not start. */
+async function bulkBackup(dest, chosen) {
+  if (bsy || bulkRunning || cloudBusy) return null;
+  const titles = chosen || actionTitles();
+  if (!titles.length) return null;
+  let outcome = null;
   bulkRunning = true;
   bsy = true;
   updateBulkBar();
@@ -5482,10 +5508,11 @@ async function bulkBackup(dest) {
     const runs = [], skipped = [];
     for (const d of dest === 'all' ? ['cloud', 'usb', 'local'] : [dest]) {
       try { runs.push([d, await prepareBackup(d, cfg)]); }
-      catch (e) { skipped.push(BACKUP_NAMES[d]); log(BACKUP_NAMES[d] + ' skipped: ' + e.message, 'err'); }
+      catch (e) { skipped.push(d); log(BACKUP_NAMES[d] + ' skipped: ' + e.message, 'err'); }
     }
     const total = runs.length * titles.length;
     let done = 0, failed = 0;
+    log('Backup started: ' + titles.length + ' game(s) to ' + (runs.map(r => BACKUP_NAMES[r[0]]).join(', ') || 'no destination'));
     backupQueue = [];
     for (const [d] of runs) for (const id of titles) backupQueue.push({ dest: d, id, name: gameName(id), state: 'waiting', fraction: 0, note: '' });
     for (const [d, run] of runs) {
@@ -5501,15 +5528,23 @@ async function bulkBackup(dest) {
           renderQueue();
         };
         step(0);
-        log(BACKUP_NAMES[d] + ': ' + id + '...');
-        try { jobNote = ''; await run(id, step); ok++; item.state = 'done'; item.fraction = 1; item.note = jobNote; }
+        const label = '[' + (done + 1) + '/' + total + '] ' + BACKUP_NAMES[d] + ': ' + gameName(id) + ' (' + id + ')';
+        const started = Date.now();
+        log(label + ' upload started');
+        try {
+          jobNote = ''; await run(id, step); ok++; item.state = 'done'; item.fraction = 1; item.note = jobNote;
+          log(label + ' done in ' + Math.round((Date.now() - started) / 1000) + ' s' + (jobNote ? '. ' + jobNote : ''), 'ok');
+        }
         catch (e) { failed++; item.state = 'failed'; item.note = e.message; item.only = e.only || ''; log(BACKUP_NAMES[d] + ' failed for ' + id + ': ' + e.message, 'err'); }
         done++;
         renderQueue();
       }
       log(BACKUP_NAMES[d] + ' finished: ' + ok + '/' + titles.length + ' game(s)', ok === titles.length ? 'ok' : 'err');
     }
-    const problems = (failed ? failed + ' failed. ' : '') + (skipped.length ? 'Skipped: ' + skipped.join(', ') + '. ' : '');
+    /* A skipped destination only matters if it was switched on in Settings. */
+    const on = cfg.backup_targets || {};
+    outcome = { failed, total, blocked: skipped.filter(d => d === 'usb' && on.usb && on.usb.enabled).map(d => BACKUP_NAMES[d]) };
+    const problems = (failed ? failed + ' failed. ' : '') + (skipped.length ? 'Skipped: ' + skipped.map(d => BACKUP_NAMES[d]).join(', ') + '. ' : '');
     showJob(problems ? 'Backup finished with problems' : 'Backup complete',
       problems ? problems + 'See the terminal for details.' : titles.length + ' game(s) backed up',
       total ? done / total : 0, problems ? 'err' : 'ok');
@@ -5523,6 +5558,42 @@ async function bulkBackup(dest) {
     renderCt();
     loadBackups();
   }
+  return outcome;
+}
+
+/* ── Back up everything, then power off ─────────────── */
+let powerAfterBackup = false;
+
+function askBackupAndPowerOff() {
+  confirmStep('Back up everything, then power off?', 'All games of the current user are backed up to every destination that is set up. Keep this page open. Save and close your game first.',
+    'Continue', () => confirmStep('Start now?', 'The PS5 turns off by itself when every backup works. If one fails, it stays on. Afterwards you need to run the jailbreak again.',
+      'Back up and power off', backupThenPowerOff));
+}
+
+async function backupThenPowerOff() {
+  const titles = [...new Set(S.filter(s => !s.usb && s.uid === curUid).map(s => s.title_id))].sort();
+  if (bsy || bulkRunning || cloudBusy || !titles.length) {
+    setPowerMessage(titles.length ? 'Something else is running. Try again when it finishes.' : 'No saves to back up.');
+    return;
+  }
+  powerAfterBackup = true;
+  setPowerMessage('');
+  switchTab('queue');
+  const result = await bulkBackup('all', titles);
+  if (!powerAfterBackup) return;
+  powerAfterBackup = false;
+  const why = !result || !result.total ? 'the backup did not run'
+    : result.failed ? result.failed + ' backup(s) failed'
+    : result.blocked.length ? result.blocked.join(', ') + ' is switched on but was skipped' : '';
+  if (why) {
+    setPowerMessage('Not powered off: ' + why + '.');
+    log('Not powering off: ' + why, 'err');
+    renderCt();
+    return;
+  }
+  log('All backups worked, powering off', 'ok');
+  await powerOffNow();
+  renderCt();
 }
 
 /* Repeats failed queue entries, sending only to the destinations that failed. */

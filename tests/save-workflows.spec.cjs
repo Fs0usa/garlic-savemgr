@@ -708,3 +708,31 @@ test('Power off asks twice and cancelling either step sends nothing', async ({ p
   await expect(page.locator('#powerStatus')).toContainText('stub refused');
   expect(sent).toEqual(['1']);
 });
+
+test('The queue keeps its scroll position while it updates', async ({ page }) => {
+  await openBackups(page, [], []);
+  await page.evaluate(() => {
+    backupQueue = Array.from({ length: 40 }, (_, i) => ({ dest: 'local', id: 'PPSA' + i, name: 'Game ' + i, state: 'waiting', fraction: 0, note: '' }));
+    switchTab('queue');
+  });
+  await page.locator('.queue-page').evaluate(e => { e.scrollTop = 600; });
+  await page.evaluate(() => { backupQueue[0].state = 'running'; backupQueue[0].fraction = 0.5; renderQueue(); });
+  expect(await page.locator('.queue-page').evaluate(e => e.scrollTop)).toBe(600);
+});
+
+test('Back up all then power off needs two confirmations and stays on when a backup fails', async ({ page }) => {
+  await openBackups(page, [], []);
+  let offs = 0;
+  await page.route('**/api/power/off', route => { offs++; return json(route, { ok: true }); });
+  await page.evaluate(() => { switchTab('home'); });
+  await page.getByRole('button', { name: 'Back up all, then power off' }).click();
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await page.getByRole('button', { name: 'Back up all, then power off' }).click();
+  await page.getByRole('button', { name: 'Continue' }).click();
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  expect(offs).toBe(0);
+  for (const [result, expected] of [[{ failed: 1, total: 3, blocked: [] }, 0], [{ failed: 0, total: 3, blocked: ['USB backup'] }, 0], [{ failed: 0, total: 3, blocked: [] }, 1]]) {
+    await page.evaluate(async r => { bulkBackup = async () => r; await backupThenPowerOff(); }, result);
+    expect(offs).toBe(expected);
+  }
+});
