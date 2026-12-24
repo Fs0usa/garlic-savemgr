@@ -1,0 +1,20 @@
+{
+  "name": "PManager",
+  "icons_url": "icons.json",
+  "payloads": [
+    {
+      "id": "pmanager",
+      "name": "PManager",
+      "filename": "pmanager.elf",
+      "url": "https://github.com/Fs0usa/garlic-savemgr/releases/download/v2.0.9.2/pmanager.elf",
+      "description": "PS5 save manager with backups and a home page for your payloads. Web UI on port 8082.",
+      "version": "v2.0.9.2",
+      "last_update": "2026-12-24",
+      "category": "Save Management",
+      "checksum": "cff84e3edc4fec5bb385983dd0c5e1af068e78cd8f258664ac671c7a1c9a3555",
+      "author": "Fs0usa, based on Garlic SaveMgr by earthonion",
+      "icon_key": "pmanager",
+      "source": "https://github.com/Fs0usa/garlic-savemgr"
+    }
+  ]
+}
