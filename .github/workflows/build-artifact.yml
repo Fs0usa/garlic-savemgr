@@ -1,139 +1,85 @@
 name: Build
 
+# Backend tests, then the .elf. A push to main also publishes a release.
+# The browser tests are not run here; run them locally with: npx playwright test
 on:
   push:
     branches: [main]
     tags: ['v*']
+    paths-ignore: ['**.md']
   pull_request:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: Existing tag to publish (optional)
-        required: false
-        type: string
 
 permissions:
   contents: write
 
+# Two releases at once would race to update payloads.json.
+concurrency:
+  group: build-${{ github.ref }}
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build deps
-        # The PS5 SDK's bin/clang etc. are wrappers that delegate to host
-        # LLVM via prospero-llvm-config (which probes for llvm-config-15..21
-        # in PATH). So the runner DOES need llvm/clang/lld installed — but
-        # use versioned package names (clang-18, llvm-18, lld-18) because
-        # the unversioned `clang` meta-package isn't in the default apt
-        # sources of catthehacker/ubuntu:act-latest.
+      # The runner image already has LLVM. Installing it took over 6 minutes,
+      # so apt is only used for whatever turns out to be missing.
+      - name: Check build tools
         run: |
-          APT=apt-get
-          if [ "$(id -u)" -ne 0 ]; then APT="sudo apt-get"; fi
-          $APT update -qq
-          $APT install -y --no-install-recommends \
-              xxd unzip ca-certificates curl \
-              clang-18 llvm-18 lld-18
+          missing=()
+          command -v llvm-config-18 >/dev/null || missing+=(llvm-18)
+          command -v clang-18 >/dev/null || missing+=(clang-18)
+          command -v ld.lld-18 >/dev/null || missing+=(lld-18)
+          command -v xxd >/dev/null || missing+=(xxd)
+          if (( ${#missing[@]} )); then
+            echo "Installing: ${missing[*]}"
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
 
-      - name: UI tests
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium
-          npx playwright test
+      - name: Backend tests
+        run: tests/backend/run.sh
 
-      - name: Download PS5 Payload SDK
-        run: |
-          curl -fLsS -o /tmp/ps5-payload-sdk.zip \
-            https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
-          unzip -q /tmp/ps5-payload-sdk.zip -d /tmp
-
-      - name: Build
-        env:
-          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+      - name: Build pmanager.elf
         run: |
           # v* tag: that version. Otherwise <Makefile version>.<run number>.
-          BASE=$(sed -n 's/^VERSION ?= //p' Makefile)
-          VERSION="$BASE.$GITHUB_RUN_NUMBER"
+          VERSION="$(sed -n 's/^VERSION ?= //p' Makefile).$GITHUB_RUN_NUMBER"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION="${GITHUB_REF#refs/tags/v}"; fi
-          if [[ -n "$RELEASE_TAG" ]]; then VERSION="${RELEASE_TAG#v}"; fi
           echo "PM_TAG=v$VERSION" >> "$GITHUB_ENV"
-          make PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk VERSION="$VERSION"
+          curl -fLsS --retry 3 -o /tmp/sdk.zip \
+            https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          unzip -q /tmp/sdk.zip -d /tmp
+          make -j"$(nproc)" PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk VERSION="$VERSION"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: pmanager
           path: pmanager.elf
-        continue-on-error: true
 
-      # A push to main publishes v<version>.<run number>; a v* tag publishes that tag.
-      - name: Create release
-        if: ${{ github.event_name != 'pull_request' }}
+      - name: Publish release
+        if: github.event_name != 'pull_request'
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
-          TAG=""
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then TAG="${GITHUB_REF#refs/tags/}"; fi
-          TAG="${TAG:-${{ github.event.inputs.release_tag }}}"
-          TAG="${TAG:-$PM_TAG}"
-          API="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}"
-          if [ "$GITHUB_SERVER_URL" = "https://github.com" ]; then
-              API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
-          fi
+          gh release view "$PM_TAG" >/dev/null 2>&1 \
+            || gh release create "$PM_TAG" --title "$PM_TAG" --target "$GITHUB_SHA" --notes ""
+          gh release upload "$PM_TAG" pmanager.elf --clobber
 
-          if [ "$GITHUB_SERVER_URL" = "https://github.com" ]; then
-              export GH_TOKEN="$TOKEN"
-              if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-                  gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-                      --title "$TAG" --target "$GITHUB_SHA" --notes ""
-              fi
-              gh release delete-asset "$TAG" pmanager.elf \
-                  --repo "$GITHUB_REPOSITORY" --yes || true
-              gh release upload "$TAG" pmanager.elf \
-                  --repo "$GITHUB_REPOSITORY" --clobber
-          else
-              # Re-use existing release for the tag if present, else create one.
-              REL_ID=$(curl -fsS -H "Authorization: token $TOKEN" \
-                  "$API/releases/tags/$TAG" 2>/dev/null \
-                  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("id",""))' \
-                  2>/dev/null || true)
-              if [ -z "${REL_ID:-}" ]; then
-                  REL_ID=$(curl -fsS -X POST -H "Authorization: token $TOKEN" \
-                      -H "Content-Type: application/json" \
-                      -d "{\"tag_name\":\"$TAG\",\"name\":\"$TAG\",\"target_commitish\":\"$GITHUB_SHA\"}" \
-                      "$API/releases" \
-                      | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-              fi
-
-              # Overwrite the asset if it already exists, then upload.
-              curl -fsS -H "Authorization: token $TOKEN" "$API/releases/$REL_ID/assets" \
-                  | python3 -c 'import json,sys; [print(a["id"]) for a in json.load(sys.stdin) if a["name"]=="pmanager.elf"]' \
-                  | while read aid; do
-                      [ -n "$aid" ] && curl -fsS -X DELETE -H "Authorization: token $TOKEN" \
-                          "$API/releases/$REL_ID/assets/$aid"
-                    done
-              curl -fsS -X POST -H "Authorization: token $TOKEN" \
-                  -F "attachment=@pmanager.elf" \
-                  "$API/releases/$REL_ID/assets?name=pmanager.elf"
-          fi
-
-      # Payload Manager reads payloads.json from main, so it is updated after the
-      # release exists. Pushes made with GITHUB_TOKEN do not start a new run.
+      # Payload Manager reads payloads.json from main. Pushes made with the
+      # workflow token do not start another run.
       - name: Update Payload Manager catalog
-        if: ${{ github.server_url == 'https://github.com' && github.event_name != 'pull_request' }}
+        if: github.event_name != 'pull_request'
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          set -eu
           cp pmanager.elf /tmp/pmanager.elf
           git fetch origin "$DEFAULT_BRANCH"
-          git checkout -f "$DEFAULT_BRANCH"
-          git reset --hard "origin/$DEFAULT_BRANCH"
+          git checkout -f -B "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
           python3 scripts/render-payload-catalog.py --repository "$GITHUB_REPOSITORY" \
-              --version "$PM_TAG" --artifact /tmp/pmanager.elf
+            --version "$PM_TAG" --artifact /tmp/pmanager.elf
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add payloads.json

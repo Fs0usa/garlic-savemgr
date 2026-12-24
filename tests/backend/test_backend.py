@@ -1,0 +1,312 @@
+"""End-to-end tests of the real server and its background jobs (see run.sh)."""
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import urllib.request
+import zipfile
+
+if os.environ.get("PM_SANDBOX") != "1":
+    sys.exit("Run tests/backend/run.sh: these tests erase /data, /user and /mnt.")
+
+BASE = "http://127.0.0.1:8082"
+UID = "10000000"
+TITLE = "PPSA00001"
+SAVES = f"/user/home/{UID}/savedata_prospero/{TITLE}"
+
+
+class FtpServer:
+    """Just enough FTP for the uploader. Keeps every stored file in memory."""
+
+    def __init__(self, fail=False, delay=0.0):
+        self.fail, self.delay, self.files, self.logins = fail, delay, {}, []
+        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._session, args=(conn,), daemon=True).start()
+
+    def _session(self, conn):
+        cwd, user, data = [], "", None
+        with conn, conn.makefile("rb") as lines:
+            def reply(text):
+                conn.sendall((text + "\r\n").encode())
+            reply("220 ready")
+            for raw in lines:
+                command, _, arg = raw.decode().strip().partition(" ")
+                command = command.upper()
+                if command == "USER":
+                    user = arg
+                    reply("331 password please")
+                elif command == "PASS":
+                    self.logins.append((user, arg))
+                    reply("230 ok")
+                elif command in ("TYPE", "MKD"):
+                    reply("257 ok" if command == "MKD" else "200 ok")
+                elif command == "CWD":
+                    cwd = [] if arg == "/" else cwd + [arg]
+                    reply("250 ok")
+                elif command == "PASV":
+                    data = socket.create_server(("127.0.0.1", 0))
+                    port = data.getsockname()[1]
+                    reply(f"227 Entering Passive Mode (127,0,0,1,{port >> 8},{port & 255})")
+                elif command == "STOR":
+                    if self.fail:
+                        reply("550 disk full")
+                        continue
+                    reply("150 send it")
+                    peer, _ = data.accept()
+                    time.sleep(self.delay)
+                    with peer:
+                        body = b"".join(iter(lambda: peer.recv(65536), b""))
+                    self.files["/".join(cwd + [arg])] = body
+                    reply("226 stored")
+                elif command == "QUIT":
+                    reply("221 bye")
+                    return
+                else:
+                    reply("502 not supported")
+
+    def close(self):
+        self.sock.close()
+
+
+def call(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(BASE + path, data=data, method="GET" if data is None else "POST")
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return response.read().decode(errors="replace")
+
+
+def api(path, body=None):
+    return json.loads(call(path, body))
+
+
+def wait_for(check, what, timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            result = check()
+        except OSError:
+            result = None
+        if result:
+            return result
+        time.sleep(0.1)
+    raise AssertionError("timed out waiting for " + what)
+
+
+def put(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(content)
+
+
+def unzip(blob):
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        assert archive.testzip() is None, "corrupt zip"
+        return {name: archive.read(name) for name in archive.namelist()}
+
+
+class BackendTest(unittest.TestCase):
+    def setUp(self):
+        for top in ("/data", "/user", "/mnt", "/system_data"):
+            for name in os.listdir(top):
+                shutil.rmtree(f"{top}/{name}", ignore_errors=True) if os.path.isdir(f"{top}/{name}") \
+                    else os.remove(f"{top}/{name}")
+        os.makedirs("/data/test")
+        os.makedirs("/data/garlic")
+        self.saves = {"sdimg_SLOT1": os.urandom(300_000), "sdimg_SLOT2": os.urandom(1_500_000)}
+        for name, content in self.saves.items():
+            put(f"{SAVES}/{name}", content)
+        self.expected = {f"{TITLE}/{UID}/{name}": content for name, content in self.saves.items()}
+        self.servers, self.processes = [], []
+        self.start()
+
+    def tearDown(self):
+        if os.environ.get("PM_LOG") and os.path.exists("/data/test/server.log"):
+            with open("/data/test/server.log", errors="replace") as log:
+                print(log.read()[-3000:], file=sys.stderr)
+            try:
+                print("== api/log", call("/api/log")[-2500:], file=sys.stderr)
+                print("== auto", call("/api/cloud/auto_status"), file=sys.stderr)
+                with open("/data/garlic/cloud.json") as handle:
+                    print("== config", handle.read(), file=sys.stderr)
+            except OSError as error:
+                print("no diagnostics:", error, file=sys.stderr)
+        for process in self.processes:
+            process.kill()
+            process.wait()
+        for server in self.servers:
+            server.close()
+
+    def start(self):
+        with open("/data/test/server.log", "ab") as log:
+            process = subprocess.Popen([os.environ["PM_BINARY"]], stdout=log, stderr=log)
+        self.processes.append(process)
+        wait_for(lambda: call("/api/log") is not None and process.poll() is None, "the server to start")
+        return process
+
+    def ftp(self, **options):
+        server = FtpServer(**options)
+        self.servers.append(server)
+        return server
+
+    def configure(self, *servers, auto=False, enabled=True, password="secret"):
+        config = {
+            "enabled": enabled,
+            "provider": "ftp",
+            "ftp_servers": [{"host": "127.0.0.1", "port": s.port, "user": f"user{i}",
+                             "pass": password, "remote_path": "/backups"}
+                            for i, s in enumerate(servers)],
+            "backup_targets": {"local": {"enabled": False}, "usb": {"enabled": False},
+                               "ftp": {"enabled": bool(servers)}},
+            "auto_backup": {"enabled": auto, "poll_seconds": 1, "settle_seconds": 1},
+        }
+        self.assertNotIn("error", api("/api/settings/cloud", config))
+
+    def job(self):
+        return api("/api/cloud/status")
+
+    def backup(self, target=""):
+        suffix = f"&target={target}" if target else ""
+        self.assertEqual(api(f"/api/cloud/upload_title?id={TITLE}{suffix}"), {"ok": True})
+        wait_for(lambda: not self.job()["running"], "the backup job")
+        return self.job()
+
+    def stored(self, server):
+        self.assertEqual(len(server.files), 1, list(server.files))
+        return unzip(next(iter(server.files.values())))
+
+    # ── manual backups ──────────────────────────────────────────
+
+    def test_ftp_backup_reaches_every_server_byte_for_byte(self):
+        first, second = self.ftp(), self.ftp()
+        self.configure(first, second)
+        job = self.backup("ftp")
+        self.assertTrue(job["last_ok"], job)
+        self.assertEqual(self.stored(first), self.expected)
+        self.assertEqual(self.stored(second), self.expected)
+        self.assertEqual(second.logins, [("user1", "secret")])
+
+    def test_one_failing_server_does_not_stop_the_others(self):
+        broken, good = self.ftp(fail=True), self.ftp()
+        self.configure(broken, good)
+        job = self.backup("ftp")
+        self.assertEqual(self.stored(good), self.expected)
+        self.assertIn("1/2", json.dumps(job))
+
+    def test_failure_is_reported_when_no_server_accepts(self):
+        self.configure(self.ftp(fail=True))
+        job = self.backup("ftp")
+        self.assertFalse(job["last_ok"], job)
+
+    def test_local_and_usb_destinations_write_a_valid_zip(self):
+        os.makedirs("/mnt/usb0")
+        self.configure()
+        for target, folder in (("local", "/data/garlic/backups"), ("usb", "/mnt/usb0/garlic-backups")):
+            job = self.backup(target)
+            self.assertTrue(job["last_ok"], (target, job))
+            found = [os.path.join(d, f) for d, _, files in os.walk(folder) for f in files]
+            self.assertEqual(len(found), 1, found)
+            with open(found[0], "rb") as handle:
+                self.assertEqual(unzip(handle.read()), self.expected)
+
+    def test_chosen_destination_overrides_the_saved_ones(self):
+        server = self.ftp()
+        self.configure(server)
+        self.assertTrue(self.backup("local")["last_ok"])
+        self.assertEqual(server.files, {}, "a local backup must not also upload")
+        self.assertIn("error", api(f"/api/cloud/upload_title?id={TITLE}&target=bogus"))
+
+    def test_chosen_destination_works_with_the_switch_off(self):
+        self.configure(enabled=False)
+        self.assertFalse(self.backup()["last_ok"])
+        self.assertTrue(self.backup("local")["last_ok"])
+
+    def test_second_job_is_refused_while_one_is_running(self):
+        server = self.ftp(delay=2)
+        self.configure(server)
+        self.assertEqual(api(f"/api/cloud/upload_title?id={TITLE}&target=ftp"), {"ok": True})
+        self.assertIn("error", api(f"/api/cloud/upload_title?id={TITLE}&target=ftp"))
+        wait_for(lambda: not self.job()["running"], "the backup job")
+        self.assertEqual(self.stored(server), self.expected)
+
+    # ── settings ────────────────────────────────────────────────
+
+    def test_saved_password_is_hidden_and_survives_a_resave(self):
+        server = self.ftp()
+        self.configure(server)
+        shown = api("/api/settings/cloud")["config"]["ftp_servers"][0]["pass"]
+        self.assertNotEqual(shown, "secret")
+        self.configure(server, password=shown)
+        self.assertTrue(self.backup("ftp")["last_ok"])
+        self.assertEqual(server.logins[-1], ("user0", "secret"))
+
+    # ── automatic backup when a game closes ─────────────────────
+
+    def play(self, change):
+        put("/data/test/running", f"42 {TITLE}".encode())
+        wait_for(lambda: f"watching {TITLE}" in call("/api/log"), "the watcher to see the game")
+        if change:
+            self.saves["sdimg_SLOT1"] = os.urandom(400_000)
+            put(f"{SAVES}/sdimg_SLOT1", self.saves["sdimg_SLOT1"])
+            self.expected[f"{TITLE}/{UID}/sdimg_SLOT1"] = self.saves["sdimg_SLOT1"]
+        os.remove("/data/test/running")
+
+    def test_closing_a_game_backs_up_its_changed_save(self):
+        server = self.ftp()
+        self.configure(server, auto=True)
+        self.play(change=True)
+        wait_for(lambda: server.files and not self.job()["running"], "the automatic backup")
+        self.assertEqual(self.stored(server), self.expected)
+
+    def test_closing_a_game_without_changes_uploads_nothing(self):
+        server = self.ftp()
+        self.configure(server, auto=True)
+        self.play(change=False)
+        wait_for(lambda: f"no save changes for {TITLE}" in call("/api/log"), "the watcher's decision")
+        self.assertEqual(server.files, {})
+
+    def test_automatic_backup_still_works_after_rest_mode(self):
+        server = self.ftp()
+        self.configure(server, auto=True)
+        self.processes[0].send_signal(signal.SIGCONT)
+        wait_for(lambda: "resumed; rescanned" in call("/api/log") or "resumed, rescanned" in call("/api/log"),
+                 "the resume handling")
+        self.play(change=True)
+        wait_for(lambda: server.files and not self.job()["running"], "the automatic backup")
+        self.assertEqual(self.stored(server), self.expected)
+
+    # ── stopping and replacing the server ───────────────────────
+
+    def test_stop_waits_for_the_running_upload(self):
+        server = self.ftp(delay=3)
+        self.configure(server)
+        api(f"/api/cloud/upload_title?id={TITLE}&target=ftp")
+        wait_for(lambda: server.logins, "the upload to begin")
+        self.assertTrue(api("/api/shutdown")["ok"])
+        self.assertEqual(self.processes[0].wait(timeout=30), 0)
+        self.assertEqual(self.stored(server), self.expected)
+
+    def test_starting_a_new_copy_replaces_the_old_one(self):
+        old = self.processes[0]
+        new = self.start()
+        self.assertEqual(old.wait(timeout=30), 0)
+        self.assertIsNone(new.poll())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -3779,7 +3779,10 @@ static int cloud_collect_title_files(const char *title_id, const char *uid, zip_
     return strspn(title_id + 4, "0123456789") == 5;
 }
 
-static void auto_save_title_id(const char *running, char *save_id, size_t save_sz) {
+static void auto_save_title_id(const char *app_title, char *save_id, size_t save_sz) {
+    /* The caller passes one buffer for both, so copy before clearing it. */
+    char running[32];
+    snprintf(running, sizeof(running), "%s", app_title);
     save_id[0] = 0;
     if (strncmp(running, "PPSA", 4) == 0) {
         char path[MAX_PATH_LEN];
@@ -5107,6 +5110,11 @@ static void home_send_payloads(int sock) {
      job->is_title = 1;
      snprintf(job->title_id, sizeof(job->title_id), "%s", tid);
     request_profile_uid(url, job->user_id, sizeof(job->user_id));
+    if (cloud_request_target(url, job->target, sizeof(job->target)) < 0) {
+        free(job);
+        http_json(sock, "{\"error\":\"Unknown backup destination\"}");
+        return;
+    }
 
      char err[256] = {0};
      if (cloud_start_job(job, err, sizeof(err)) < 0) {

@@ -42,4 +42,8 @@ ui-preview: src/ui.html
 	@echo "UI preview: http://127.0.0.1:$(PREVIEW_PORT)/"
 	cd $(PREVIEW_DIR) && python3 -m http.server $(PREVIEW_PORT) --bind 0.0.0.0
 
-.PHONY: all clean ui-preview
+# Backend tests; needs gcc, xxd, python3 and bubblewrap.
+test:
+	tests/backend/run.sh
+
+.PHONY: all clean ui-preview test

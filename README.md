@@ -11,6 +11,12 @@ In Payload Manager open **Settings → Manage Sources → Add Source** and paste
 The source works after the first release has been built. Then open `http://<PS5 IP>:8082/`.
 Existing settings and backups stay in `/data/garlic`.
 
+## Tests
+
+`make test` runs the real server on Linux in a sandbox and checks backups, the
+automatic backup on game close, stop and replace. GitHub runs it before every
+release. Browser tests are local only: `npx playwright test`.
+
 PS5 save decrypt/encrypt/browse with embedded web UI.
 
 ## Usage
