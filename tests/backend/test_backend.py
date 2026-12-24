@@ -376,6 +376,66 @@ class BackendTest(unittest.TestCase):
         api("/api/backups/drive?id=" + TITLE, {})
         self.assertEqual(self.places(refresh=True)["drive"][0], [TITLE])
 
+    # ── unchanged games are skipped ─────────────────────────────
+
+    def test_unchanged_game_is_not_copied_again(self):
+        server = self.ftp()
+        self.configure(server)
+        self.backup("ftp")
+        self.backup("local")
+        for target in ("ftp", "local"):
+            job = self.backup(target)
+            self.assertTrue(job["last_ok"], job)
+            self.assertIn("nothing copied", job["note"])
+        self.assertEqual((server.stores, len(self.zips())), (1, 1))
+        self.assertIn(f"{TITLE}: no changes, FTP 127.0.0.1 already has it", call("/api/log"))
+
+    def test_changed_save_is_backed_up_again(self):
+        server = self.ftp()
+        self.configure(server)
+        self.backup("ftp")
+        changed = os.urandom(300_000)  # same size: only the content differs
+        put(f"{SAVES}/sdimg_SLOT1", changed)
+        time.sleep(1.1)  # file names carry the second they were made
+        self.assertEqual(self.backup("ftp")["note"], "")
+        self.assertEqual(server.stores, 2)
+        newest = unzip(server.files[max(server.files)])
+        self.assertEqual(newest[f"{TITLE}/{UID}/sdimg_SLOT1"], changed)
+
+    def test_deleted_backup_is_made_again(self):
+        server = self.ftp()
+        self.configure(server)
+        self.backup("ftp")
+        self.backup("local")
+        server.files.clear()
+        shutil.rmtree("/data/garlic/backups")
+        self.backup("ftp")
+        self.backup("local")
+        self.assertEqual((server.stores, len(self.zips())), (2, 1))
+
+    def test_new_destination_gets_the_game_and_the_old_one_does_not(self):
+        first, second = self.ftp(), self.ftp()
+        self.configure(first)
+        self.backup("ftp")
+        self.configure(first, second)
+        job = self.backup("ftp")
+        self.assertIn("1 of 2", job["note"])
+        self.assertEqual((first.stores, second.stores), (1, 1))
+        self.assertEqual(self.stored(second), self.expected)
+
+    def test_skipping_is_remembered_after_a_restart(self):
+        server = self.ftp()
+        self.configure(server)
+        self.backup("ftp")
+        self.processes[-1].kill()
+        self.processes[-1].wait()
+        self.start()
+        self.backup("ftp")
+        self.assertEqual(server.stores, 1)
+
+    def zips(self):
+        return [f for _, _, files in os.walk("/data/garlic/backups") for f in files if f.endswith(".zip")]
+
     # ── logs ────────────────────────────────────────────────────
 
     def test_log_explains_a_failed_backup_and_survives_a_restart(self):

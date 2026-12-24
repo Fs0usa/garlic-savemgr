@@ -4907,7 +4907,7 @@ async function pollCloudStatus() {
     cloudAwaiting = false;
     cloudBusy = false;
     if (cloudPoll) { clearInterval(cloudPoll); cloudPoll = null; }
-    if (d.last_ok) log('Cloud backup uploaded to ' + d.last_remote, 'ok');
+    if (d.last_ok) log(d.note || 'Cloud backup uploaded to ' + d.last_remote, 'ok');
     else log('Cloud backup failed: ' + (d.last_error || d.config_error || 'unknown error'), 'err');
   } catch (e) {
     cloudAwaiting = false;
@@ -5265,6 +5265,8 @@ async function bulkExportTitle(titleId, decrypted) {
   log('Downloaded ' + titleId + ' (' + fmtB(b.size) + ')', 'ok');
 }
 
+let jobNote = ''; /* why the last job copied nothing, or less */
+
 function waitCloudUploadDone(onProgress) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
@@ -5281,6 +5283,8 @@ function waitCloudUploadDone(onProgress) {
           return;
         }
         clearInterval(iv);
+        jobNote = d.note || '';
+        if (jobNote) log(jobNote, 'ok');
         if (d.last_ok) resolve(d);
         else reject(Object.assign(new Error(d.last_error || d.config_error || 'Cloud upload failed'), { only: d.failed }));
       } catch (e) {
@@ -5439,7 +5443,7 @@ async function bulkBackup(dest) {
         };
         step(0);
         log(BACKUP_NAMES[d] + ': ' + id + '...');
-        try { await run(id, step); ok++; item.state = 'done'; item.fraction = 1; }
+        try { jobNote = ''; await run(id, step); ok++; item.state = 'done'; item.fraction = 1; item.note = jobNote; }
         catch (e) { failed++; item.state = 'failed'; item.note = e.message; item.only = e.only || ''; log(BACKUP_NAMES[d] + ' failed for ' + id + ': ' + e.message, 'err'); }
         done++;
         renderQueue();
@@ -5484,8 +5488,10 @@ async function retryBackups(items) {
       item.state = 'running';
       step(0);
       try {
+        jobNote = '';
         await (await prepareBackup(item.dest, cfg))(item.id, step, item.only);
         item.state = 'done';
+        item.note = jobNote;
         item.fraction = 1;
         log(BACKUP_NAMES[item.dest] + ' retry worked for ' + item.id, 'ok');
       } catch (e) {

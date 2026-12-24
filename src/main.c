@@ -334,6 +334,7 @@
      char last_error[256];
      char last_remote[512];
      char failed[1024];   /* destinations that failed in the last job, one per line */
+     char note[160];      /* why nothing, or less, was copied */
  } cloud_state_t;
 
  static cloud_state_t g_cloud_state = {0};
@@ -934,8 +935,15 @@ static void cloud_default_config(cloud_config_t *cfg) {
      g_cloud_state.last_ok = 0;
      g_cloud_state.last_error[0] = 0;
      g_cloud_state.failed[0] = 0;
+     g_cloud_state.note[0] = 0;
      snprintf(g_cloud_state.active, sizeof(g_cloud_state.active), "%s", active ? active : "Cloud upload");
      pthread_mutex_unlock(&g_cloud_mtx);return 0;
+ }
+
+ static void cloud_set_note(const char *note) {
+     pthread_mutex_lock(&g_cloud_mtx);
+     snprintf(g_cloud_state.note, sizeof(g_cloud_state.note), "%s", note);
+     pthread_mutex_unlock(&g_cloud_mtx);
  }
 
  static void cloud_set_progress(int progress, const char *remote) {
@@ -4392,6 +4400,110 @@ static void bk_send(int sock, const char *url) {
     free(json);
 }
 
+/* ── Skipping games that have not changed ─────────────────────────
+ * Each successful backup is remembered with a fingerprint of the save files.
+ * A destination is skipped only if the fingerprint still matches and the ZIP
+ * made then can still be seen there. */
+#define US_FILE "/data/garlic/backup_state.txt"
+
+/* Order of the files does not matter. 0 means "unknown": never skip. */
+static uint64_t us_fingerprint(const zip_file_t *files, int nfiles, char *iobuf) {
+    uint64_t total = 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < nfiles; i++) {
+        uint64_t hash = 14695981039346656037ULL, size = 0;
+        for (const char *p = files[i].name; *p; p++) hash = (hash ^ (unsigned char)*p) * 1099511628211ULL;
+        int fd = open(files[i].path, O_RDONLY);
+        if (fd < 0) return 0;
+        ssize_t got;
+        size_t held = 0;
+        /* whole 8-byte words, so how read() splits the file cannot change the result */
+        while ((got = read(fd, iobuf + held, BUF_SIZE - held)) > 0) {
+            held += (size_t)got;
+            size += (uint64_t)got;
+            size_t i8 = 0;
+            for (; i8 + 8 <= held; i8 += 8) {
+                uint64_t word;
+                memcpy(&word, iobuf + i8, 8);
+                hash = (hash ^ word) * 1099511628211ULL;
+                hash ^= hash >> 29;
+            }
+            memmove(iobuf, iobuf + i8, held - i8);
+            held -= i8;
+        }
+        close(fd);
+        if (got < 0) return 0;
+        for (size_t k = 0; k < held; k++) hash = (hash ^ (unsigned char)iobuf[k]) * 1099511628211ULL;
+        total += (hash ^ size) * 0xff51afd7ed558ccdULL;
+    }
+    return total ? total : 1;
+}
+
+/* A line is: destination, game, fingerprint, file, separated by tabs. */
+static int us_lookup(const char *key, uint64_t fingerprint, char *path, size_t cap) {
+    FILE *f = fopen(US_FILE, "r");
+    if (!f) return 0;
+    char line[2400];
+    int found = 0;
+    size_t key_len = strlen(key);
+    while (!found && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = 0;
+        if (strncmp(line, key, key_len) || line[key_len] != '\t') continue;
+        char *end = NULL;
+        uint64_t stored = strtoull(line + key_len + 1, &end, 16);
+        if (stored != fingerprint || !end || *end != '\t') continue;
+        snprintf(path, cap, "%s", end + 1);
+        found = 1;
+    }
+    fclose(f);
+    return found;
+}
+
+static void us_record(const char *key, uint64_t fingerprint, const char *path) {
+    if (!fingerprint) return;
+    mkdir("/data/garlic", 0777);
+    FILE *out = fopen(US_FILE ".tmp", "w");
+    if (!out) return;
+    FILE *in = fopen(US_FILE, "r");
+    char line[2400];
+    size_t key_len = strlen(key);
+    while (in && fgets(line, sizeof(line), in))
+        if (strncmp(line, key, key_len) || line[key_len] != '\t') fputs(line, out);
+    if (in) fclose(in);
+    fprintf(out, "%s\t%016llx\t%s\n", key, (unsigned long long)fingerprint, path);
+    if (fclose(out) == 0) rename(US_FILE ".tmp", US_FILE);
+}
+
+/* Is the ZIP of the last backup still in the folder or on the drive? */
+static int us_file_there(const char *key, uint64_t fingerprint) {
+    char path[1200];
+    struct stat st;
+    return fingerprint && us_lookup(key, fingerprint, path, sizeof(path))
+        && stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+/* The same question for an FTP server. No answer counts as "not there". */
+static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t fingerprint) {
+    char path[1200], err[256];
+    if (!fingerprint || !us_lookup(key, fingerprint, path, sizeof(path))) return 0;
+    char *name = strrchr(path, '/');
+    if (!name) return 0;
+    *name++ = 0;
+    ftp_client_t ftp;
+    if (ftp_connect_login(&ftp, cfg, err, sizeof(err)) < 0) return 0;
+    int there = 0;
+    if (bk_ftp_cwd(&ftp, path) == 0) {
+        char *names = bk_ftp_list(&ftp), *cursor = names;
+        for (char *line = names ? strtok_r(cursor, "\r\n", &cursor) : NULL; line && !there;
+             line = strtok_r(NULL, "\r\n", &cursor)) {
+            char *slash = strrchr(line, '/');
+            there = !strcmp(slash ? slash + 1 : line, name);
+        }
+        free(names);
+    }
+    ftp_close(&ftp);
+    return there;
+}
+
  static void *cloud_upload_thread(void *arg) {
      cloud_job_args_t *job = (cloud_job_args_t *)arg;
      unsigned missed_before = atomic_load(&g_missed_count);
@@ -4557,10 +4669,36 @@ static void bk_send(int sock, const char *url) {
         final_target_count = target_total;
         if (target_total <= 0) failed[0] = 0;
 
+        int skip_local = 0, skip_usb = 0, skip_ftp[CLOUD_MAX_FTP] = {0}, unchanged = 0;
+        char subject[600], key_local[1200] = {0}, key_usb[1200] = {0}, key_ftp[CLOUD_MAX_FTP][1200];
+        uint64_t fingerprint = 0;
+        /* what was backed up: a whole game, or one save, encrypted or not */
+        snprintf(subject, sizeof(subject), "%s/%s/%s/%s", target_title,
+                 job->is_title ? job->user_id : job->save.user_id,
+                 job->is_title ? "*" : job->save.save_name, decrypted_auto ? "dec" : "enc");
+        if (target_total > 0) {
+            cloud_set_step(27, "Checking for changes", remote_full);
+            fingerprint = us_fingerprint(upload_files, upload_nfiles, iobuf);
+        }
+        if (cfg.targets.local.enabled) {
+            snprintf(key_local, sizeof(key_local), "local:%s\t%s", cfg.targets.local.path, subject);
+            unchanged += skip_local = us_file_there(key_local, fingerprint);
+        }
+        if (cfg.targets.usb.enabled) {
+            snprintf(key_usb, sizeof(key_usb), "usb:%s\t%s", cfg.targets.usb.path, subject);
+            unchanged += skip_usb = us_file_there(key_usb, fingerprint);
+        }
+        for (int f = 0; cfg.targets.ftp_enabled && f < cfg.ftp_count; f++) {
+            snprintf(key_ftp[f], sizeof(key_ftp[f]), "ftp:%s:%d:%s:%s\t%s", cfg.ftps[f].host,
+                     cfg.ftps[f].port, cfg.ftps[f].user, cfg.ftps[f].remote_path, subject);
+            unchanged += skip_ftp[f] = us_ftp_there(&cfg.ftps[f], key_ftp[f], fingerprint);
+        }
+        int need_zip = unchanged < target_total;
+
         if (target_total <= 0) {
             snprintf(err, sizeof(err), "No backup targets are enabled");
             ret = -1;
-        } else {
+        } else if (need_zip) {
             cloud_set_step(30, "Packaging backup ZIP", remote_full);
             if (cloud_stage_zip_file(remote_name, upload_files, upload_nfiles, iobuf,
                                      stage_path, sizeof(stage_path), err, sizeof(err)) < 0) {
@@ -4568,9 +4706,28 @@ static void bk_send(int sock, const char *url) {
             }
         }
 
-        failed[0] = stage_path[0] ? 0 : failed[0];
+        failed[0] = stage_path[0] || !need_zip ? 0 : failed[0];
+        int ready = stage_path[0] || !need_zip;
+        if (ready && unchanged) {
+            success_count += unchanged;
+            target_done += unchanged;
+            if (skip_local) bk_mark("local", target_title);
+            if (skip_usb) bk_mark("usb", target_title);
+            for (int f = 0; cfg.targets.ftp_enabled && f < cfg.ftp_count; f++) {
+                char place[400];
+                snprintf(place, sizeof(place), "ftp:%s:%d:%s", cfg.ftps[f].host, cfg.ftps[f].port, cfg.ftps[f].user);
+                if (skip_ftp[f]) bk_mark(place, target_title);
+                if (skip_ftp[f]) logprintf("[PManager] %s: no changes, FTP %s already has it", target_title, cfg.ftps[f].host);
+            }
+            if (skip_local) logprintf("[PManager] %s: no changes, the PS5 folder already has it", target_title);
+            if (skip_usb) logprintf("[PManager] %s: no changes, the USB drive already has it", target_title);
+            char note[160];
+            if (need_zip) snprintf(note, sizeof(note), "No changes in %d of %d places, not copied again there", unchanged, target_total);
+            else snprintf(note, sizeof(note), "No changes since the last backup, nothing copied");
+            cloud_set_note(note);
+        }
 
-        if (stage_path[0] && cfg.targets.local.enabled) {
+        if (stage_path[0] && cfg.targets.local.enabled && !skip_local) {
             target_err[0] = 0;
             target_done++;
             int ok;
@@ -4589,6 +4746,7 @@ static void bk_send(int sock, const char *url) {
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                          "%slocal:%s", all_paths[0] ? "; " : "", target_path);
                 bk_mark("local", target_title);
+                us_record(key_local, fingerprint, target_path);
             } else {
                 fail_count++;
                 snprintf(err + strlen(err), sizeof(err) - strlen(err), "%slocal: %s",
@@ -4601,7 +4759,7 @@ static void bk_send(int sock, const char *url) {
             notify("PManager: %s", step_msg);
         }
 
-        if (stage_path[0] && cfg.targets.usb.enabled) {
+        if (stage_path[0] && cfg.targets.usb.enabled && !skip_usb) {
             target_err[0] = 0;
             target_done++;
             int ok;
@@ -4620,6 +4778,7 @@ static void bk_send(int sock, const char *url) {
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                          "%susb:%s", all_paths[0] ? "; " : "", target_path);
                 bk_mark("usb", target_title);
+                us_record(key_usb, fingerprint, target_path);
             } else {
                 fail_count++;
                 snprintf(err + strlen(err), sizeof(err) - strlen(err), "%susb: %s",
@@ -4633,6 +4792,7 @@ static void bk_send(int sock, const char *url) {
         }
 
         for (int f = 0; stage_path[0] && cfg.targets.ftp_enabled && f < cfg.ftp_count; f++) {
+            if (skip_ftp[f]) continue;
             target_err[0] = 0;
             target_done++;
             cfg.ftp = cfg.ftps[f];
@@ -4658,6 +4818,7 @@ static void bk_send(int sock, const char *url) {
                 char place[400];
                 snprintf(place, sizeof(place), "ftp:%s:%d:%s", cfg.ftp.host, cfg.ftp.port, cfg.ftp.user);
                 bk_mark(place, target_title);
+                us_record(key_ftp[f], fingerprint, remote_full);
             } else {
                 fail_count++;
                 snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sftp %s: %s",
@@ -5586,7 +5747,8 @@ static void google_handle(int sock, const char *url, const char *req, int n, cha
      json_escape(st.last_remote, last_path, sizeof(last_path));
      json_escape(cfg_err, cfg_err_esc, sizeof(cfg_err_esc));
 
-     char failed_esc[2048];
+     char failed_esc[2048], note[320];
+     json_escape(st.note, note, sizeof(note));
      json_escape(st.failed, failed_esc, sizeof(failed_esc));
      char json[8192];
      snprintf(json, sizeof(json),
@@ -5596,7 +5758,7 @@ static void google_handle(int sock, const char *url, const char *req, int n, cha
          "\"direct_drive_supported\":false,"
          "\"running\":%s,\"progress\":%d,\"active\":\"%s\","
          "\"last_ok\":%s,\"last_error\":\"%s\",\"last_remote\":\"%s\","
-         "\"config_error\":\"%s\",\"failed\":\"%s\"}",
+         "\"config_error\":\"%s\",\"failed\":\"%s\",\"note\":\"%s\"}",
          cfg_ok ? "true" : "false",
          (cfg_ok && cfg.enabled) ? "true" : "false",
          provider,
@@ -5613,7 +5775,8 @@ static void google_handle(int sock, const char *url, const char *req, int n, cha
          last_err,
          last_path,
          cfg_err_esc,
-         failed_esc);
+         failed_esc,
+         note);
      http_json(sock, json);
  }
 
