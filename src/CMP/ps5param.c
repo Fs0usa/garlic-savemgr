@@ -152,7 +152,7 @@ static void ps5param_scan_dev(void) {
     g_param_scanned = 1;
     DIR *d = opendir("/dev");
     if (!d) {
-        logprintf("[GarlicMgr] PS5PARAM: opendir(/dev) failed errno=%d\n", errno);
+        logprintf("[PManager] PS5PARAM: opendir(/dev) failed errno=%d\n", errno);
         return;
     }
     struct dirent *e;
@@ -168,7 +168,7 @@ static void ps5param_scan_dev(void) {
         len += (size_t)n;
     }
     closedir(d);
-    logprintf("[GarlicMgr] PS5PARAM: /dev nodes matching 'pfs':%s\n", len ? line : " (none)");
+    logprintf("[PManager] PS5PARAM: /dev nodes matching 'pfs':%s\n", len ? line : " (none)");
 }
 
 static int ps5param_blob_magic_ok(const uint8_t *blob) {
@@ -215,7 +215,7 @@ static int ps5param_ioctl(const char *img, uint8_t *blob, uint32_t size, int wr)
             int oe = errno;
             if (!g_param_logged_open[di]) {
                 g_param_logged_open[di] = 1;
-                logprintf("[GarlicMgr] PS5PARAM: open(%s) failed errno=%d\n", g_param_devs[di], oe);
+                logprintf("[PManager] PS5PARAM: open(%s) failed errno=%d\n", g_param_devs[di], oe);
             }
             if (!last_errno)
                 last_errno = oe;
@@ -224,7 +224,7 @@ static int ps5param_ioctl(const char *img, uint8_t *blob, uint32_t size, int wr)
         any_open = 1;
         if (!g_param_logged_open[di]) {
             g_param_logged_open[di] = 1;
-            logprintf("[GarlicMgr] PS5PARAM: open(%s) OK\n", g_param_devs[di]);
+            logprintf("[PManager] PS5PARAM: open(%s) OK\n", g_param_devs[di]);
         }
         for (int ci = 0; ci < 2; ci++) {
             unsigned cmd = cmds[ci];
@@ -240,7 +240,7 @@ static int ps5param_ioctl(const char *img, uint8_t *blob, uint32_t size, int wr)
             errno = 0;
             int r = ioctl(fd, cmd, &a);
             int ie = errno;
-            logprintf("[GarlicMgr] PS5PARAM: %s %s cmd=%08x ret=%d errno=%d\n", g_param_devs[di],
+            logprintf("[PManager] PS5PARAM: %s %s cmd=%08x ret=%d errno=%d\n", g_param_devs[di],
                       wr ? "write" : "read", cmd, r, r < 0 ? ie : 0);
             if (r < 0) {
                 last_errno = ie ? ie : EIO;
@@ -266,7 +266,7 @@ static int ps5param_ioctl(const char *img, uint8_t *blob, uint32_t size, int wr)
                 return 0;
             }
             logprintf(
-                "[GarlicMgr] PS5PARAM: %s accepted read but no PS5PARAM magic "
+                "[PManager] PS5PARAM: %s accepted read but no PS5PARAM magic "
                 "(first 16: %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x)\n",
                 g_param_devs[di], blob[0], blob[1], blob[2], blob[3], blob[4], blob[5], blob[6],
                 blob[7], blob[8], blob[9], blob[10], blob[11], blob[12], blob[13], blob[14],
@@ -282,7 +282,7 @@ static int ps5param_ioctl(const char *img, uint8_t *blob, uint32_t size, int wr)
         return 0;
     } /* "no blob" */
     if (!any_open)
-        logprintf("[GarlicMgr] PS5PARAM: no candidate /dev node could be opened\n");
+        logprintf("[PManager] PS5PARAM: no candidate /dev node could be opened\n");
     int error = recognized_errno ? recognized_errno : (last_errno ? last_errno : EIO);
     if (wr)
         snprintf(g_ps5param_error, sizeof(g_ps5param_error),
@@ -313,7 +313,7 @@ int ps5param_read_sfo(const char *img, uint8_t *sfo, uint32_t sfomax) {
         return 0;
     if (ver != 0 || sz == 0 || sz > sfomax || off < CMP_PS5PARAM_HEADER_BYTES ||
         (uint64_t)off + sz > sizeof(blob)) {
-        logprintf("[GarlicMgr] PS5PARAM: bad blob header ver=%u size=%u off=%u\n", ver, sz, off);
+        logprintf("[PManager] PS5PARAM: bad blob header ver=%u size=%u off=%u\n", ver, sz, off);
         return CMP_PS5PARAM_ERR_BAD_BLOB;
     }
     if (!sfo_bytes_valid(blob + off, sz))
@@ -391,8 +391,8 @@ void ps5param_capture_for_image(const char *img) {
     if (r > 0) {
         g_mount_real_sfo_len = (uint32_t)r;
         snprintf(g_mount_real_sfo_image, sizeof(g_mount_real_sfo_image), "%s", img);
-        logprintf("[GarlicMgr] PS5PARAM: cached real param.sfo (%d B) from %s\n", r, img);
+        logprintf("[PManager] PS5PARAM: cached real param.sfo (%d B) from %s\n", r, img);
     } else if (r < 0) {
-        logprintf("[GarlicMgr] PS5PARAM: no blob read from %s (%d)\n", img, r);
+        logprintf("[PManager] PS5PARAM: no blob read from %s (%d)\n", img, r);
     }
 }

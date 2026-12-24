@@ -177,7 +177,7 @@ int garlic_lifecycle_http(int sock, const char *method, const char *url, const c
     if (garlic_lifecycle_stopping()) {
         http_json(
             sock,
-            "{\"error\":\"Garlic SaveMgr is shutting down; wait for cleanup or retry Kill GarlicMgr\"}");
+            "{\"error\":\"PManager is shutting down; wait for cleanup or retry Stop PManager\"}");
         close(sock);
         return 1;
     }
@@ -204,8 +204,8 @@ static void garlic_lifecycle_fail(const char *error) {
     snprintf(g_shutdown_error, sizeof(g_shutdown_error), "%s", error);
     atomic_store(&g_shutdown_phase, CMP_LIFECYCLE_FAILED);
     pthread_mutex_unlock(&g_lifecycle_mtx);
-    logprintf("[GarlicMgr] Shutdown stopped: %s\n", error);
-    notify("Garlic SaveMgr: shutdown cleanup failed; old instance kept running");
+    logprintf("[PManager] Shutdown stopped: %s\n", error);
+    notify("PManager: shutdown cleanup failed; old instance kept running");
 }
 static int garlic_lifecycle_finish(void) {
     /* Watcher may start a cloud job while exiting; check it before cloud state. */
@@ -233,7 +233,7 @@ static int garlic_lifecycle_finish(void) {
         garlic_transfer_end(&g_transfer, id, 1);
     }
     if (g_mounted) {
-        logprintf("[GarlicMgr] Shutdown unmounting the tracked save\n");
+        logprintf("[PManager] Shutdown unmounting the tracked save\n");
         if (unmount_save() < 0) {
             pthread_mutex_unlock(&g_mtx);
             garlic_lifecycle_fail("Native save unmount failed");
@@ -241,7 +241,7 @@ static int garlic_lifecycle_finish(void) {
         }
     }
     if (g_owner_mount_active) {
-        logprintf("[GarlicMgr] Shutdown unmounting the owner-template save\n");
+        logprintf("[PManager] Shutdown unmounting the owner-template save\n");
         UmountOpt owner;
         memset(&owner, 0, sizeof(owner));
         sceFsInitUmountSaveDataOpt(&owner);
@@ -254,10 +254,10 @@ static int garlic_lifecycle_finish(void) {
         unlink("/data/save_files/sdimg__owner_template");
         unlink("/data/save_files/_owner_template.bin");
     }
-    logprintf("[GarlicMgr] Shutdown flushing filesystem changes\n");
+    logprintf("[PManager] Shutdown flushing filesystem changes\n");
     sync();
     pthread_mutex_unlock(&g_mtx);
-    logprintf("[GarlicMgr] Shutdown cleanup complete; releasing instance ownership\n");
+    logprintf("[PManager] Shutdown cleanup complete; releasing instance ownership\n");
     return 1;
 }
 
@@ -277,7 +277,7 @@ int garlic_lifecycle_try_exit(void) {
         if (atomic_load(&g_shutdown_phase) == CMP_LIFECYCLE_DRAINING &&
             (!last_wait_log || (now && now - last_wait_log >= 5000))) {
             int cloud = cmp_cloud_running();
-            logprintf("[GarlicMgr] Shutdown waiting: requests=%u watcher=%d cloud=%d\n",
+            logprintf("[PManager] Shutdown waiting: requests=%u watcher=%d cloud=%d\n",
                       atomic_load(&g_request_workers), atomic_load(&g_watcher_active), cloud);
             last_wait_log = now;
         }

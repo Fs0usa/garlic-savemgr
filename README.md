@@ -1,10 +1,21 @@
-# Garlic SaveMgr for PS5
+# PManager
+
+PS5 save manager, forked from [Garlic SaveMgr](https://github.com/earthonion/garlic-savemgr) by earthonion (GPL-3.0).
+
+## Install with Payload Manager
+
+In Payload Manager open **Settings → Manage Sources → Add Source** and paste:
+
+`https://raw.githubusercontent.com/Fs0usa/garlic-savemgr/main/payloads.json`
+
+The source works after the first release has been built. Then open `http://<PS5 IP>:8082/`.
+Existing settings and backups stay in `/data/garlic`.
 
 PS5 save decrypt/encrypt/browse with embedded web UI.
 
 ## Usage
 
-1. Send `garlic-savemgr.elf` to elfldr
+1. Send `pmanager.elf` to elfldr
 2. Open `http://<ps5-ip>:8082` in your browser on your PC
 3. Drag and drop files into the browse tab to add/replace files
 
@@ -221,3 +232,6 @@ Requires the [PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk).
 make PS5_PAYLOAD_SDK=/path/to/ps5-payload-sdk
 ```
 
+## UI credit
+
+The visual style of the web interface is inspired by [PS5-Tools](https://github.com/maxjivi05/PS5-Tools) (GPL-3.0).

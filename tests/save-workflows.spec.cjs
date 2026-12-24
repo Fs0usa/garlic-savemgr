@@ -473,6 +473,7 @@ test('decrypted automatic-backup setting defaults off and survives save', async 
     },
   });
   await page.locator('nav .tab[data-tab="settings"]').click();
+  await page.locator('summary', { hasText: 'Automatic backup' }).click();
   const toggle = page.locator('#setAutoDecrypted');
   await expect(toggle).toBeVisible();
   await expect(toggle).not.toBeChecked();
@@ -480,4 +481,124 @@ test('decrypted automatic-backup setting defaults off and survives save', async 
   await page.getByRole('button', { name: 'Save Settings', exact: true }).click();
   await expect.poll(() => saved && saved.auto_backup.decrypted).toBe(true);
   await expect(toggle).toBeChecked();
+});
+
+async function openBackups(page, usb, calls) {
+  const save = id => ({ title_id: id, title_name: id, save_name: 'sdimg_A', type: 'ps5', uid: '18c60ea3' });
+  await openApp(page, {
+    '/api/usb_list': route => json(route, { usb }),
+    '/api/settings/cloud': route => json(route, { config: { ftp_servers: [{ host: 'nas' }] } }),
+    '/api/cloud/upload_title': (route, url) => {
+      calls.push(url.searchParams.get('target') + ':' + url.searchParams.get('id'));
+      return json(route, { ok: true });
+    },
+    '/api/cloud/status': route => json(route, { running: false, last_ok: true }),
+  });
+  await page.locator('nav .tab[data-tab="browse"]').click();
+  await expect(page.locator('#log .ll', { hasText: 'Loaded 0 saves' })).toHaveCount(2);
+  await page.evaluate(saves => { S = saves; renderL(); }, [save('PPSA00001'), save('PPSA00002')]);
+}
+
+test('Back up all sends every game to cloud, USB and PS5 folder', async ({ page }) => {
+  const calls = [];
+  await openBackups(page, [0], calls);
+  await page.locator('#bkAll').click();
+  await expect(page.locator('#log')).toContainText('Local backup finished: 2/2', { timeout: 20000 });
+  await expect(page.locator('#jobbar')).toContainText('Backup complete');
+  await expect(page.locator('#jobPct')).toHaveText('100%');
+  expect(calls).toEqual(['ftp:PPSA00001', 'ftp:PPSA00002', 'usb:PPSA00001', 'usb:PPSA00002',
+    'local:PPSA00001', 'local:PPSA00002']);
+});
+
+test('ticking a game narrows the backup and its button labels', async ({ page }) => {
+  const calls = [];
+  await openBackups(page, [0], calls);
+  await expect(page.locator('#bkAll')).toContainText('Back up all');
+  await page.locator('.bulk-cb').first().click();
+  await expect(page.locator('#bkAll')).toContainText('Back up 1 game');
+  await expect(page.locator('#bulkDumpAll')).toHaveCount(0);
+  await page.locator('#bkLocal').click();
+  await expect(page.locator('#log')).toContainText('Local backup finished: 1/1');
+  expect(calls).toEqual(['local:PPSA00001']);
+});
+
+test('USB backup is refused when no drive is plugged in', async ({ page }) => {
+  const calls = [];
+  await openBackups(page, [], calls);
+  await page.locator('#bkUsb').click();
+  await expect(page.locator('#log')).toContainText('No USB drive at /mnt/usb0');
+  expect(calls).toEqual([]);
+});
+
+test('several FTP servers are saved, and filling one needs no enable switch', async ({ page }) => {
+  let saved = null;
+  await openApp(page, {
+    '/api/settings/cloud': route => {
+      if (route.request().method() === 'POST') { saved = route.request().postDataJSON(); return json(route, { ok: true }); }
+      return json(route, { config: { enabled: false } });
+    },
+  });
+  await page.locator('nav .tab[data-tab="settings"]').click();
+  await page.locator('.f-host').fill('nas.local');
+  await page.locator('#addFtp').click();
+  await page.locator('.f-host').nth(1).fill('backup.local');
+  await page.locator('#addFtp').click();
+  await page.getByRole('button', { name: 'Save Settings', exact: true }).click();
+  await expect.poll(() => saved && saved.ftp_servers.map(f => f.host)).toEqual(['nas.local', 'backup.local']);
+  expect(saved.enabled).toBe(true);
+  expect(saved.backup_targets.ftp.enabled).toBe(true);
+});
+
+test('Home saves shortcuts and opens payload ports without loading anything', async ({ page }) => {
+  let saved = null;
+  const requests = [];
+  page.on('request', r => requests.push(new URL(r.url()).pathname));
+  await openApp(page, {
+    '/api/home': route => {
+      if (route.request().method() === 'POST') saved = route.request().postDataJSON();
+      return json(route, saved || {});
+    },
+    '/api/pldmgr/payloads': route => json(route, { items: [{ id: 'ftpsrv', name: 'FTP server', version: '1.2', filename: 'ftpsrv.elf' }], usb: [] }),
+  });
+  await page.evaluate(() => loadHome());
+  await expect(page.locator('.payload-row')).toContainText('FTP server');
+  await page.getByRole('spinbutton', { name: 'Port for FTP server' }).fill('2121');
+  await page.getByRole('spinbutton', { name: 'Port for FTP server' }).blur();
+  await expect(page.locator('.payload-row a')).toHaveAttribute('href', 'http://savemgr.local:2121/');
+  await page.locator('#homeEdit').click();
+  await page.locator('#linkName').fill('Web manager');
+  await page.locator('#linkPort').fill('8080');
+  await page.getByRole('button', { name: 'Add shortcut' }).click();
+  await expect.poll(() => saved && saved.links).toEqual([{ name: 'Web manager', port: 8080 }]);
+  expect(saved.ports).toEqual({ ftpsrv: 2121 });
+  expect(requests.filter(p => /\/(load|launch)/i.test(p))).toEqual([]);
+});
+
+test('Logs page shows both logs, copies them and downloads a txt file', async ({ page }) => {
+  await openApp(page, {
+    '/api/log': route => route.fulfill({ contentType: 'text/plain', body: '[PManager] started\n' }),
+  });
+  await page.locator('nav .tab[data-tab="logs"]').click();
+  await expect(page.locator('#allLogs')).toContainText('[PManager] started');
+  await expect(page.locator('#allLogs')).toContainText('Loaded 0 saves');
+  await page.getByRole('button', { name: 'Copy to clipboard' }).click();
+  await expect(page.locator('#logStatus')).toContainText('Copied');
+  const downloaded = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download .txt' }).click();
+  expect((await downloaded).suggestedFilename()).toMatch(/^pmanager-log-.*\.txt$/);
+});
+
+test('configured FTP servers are collapsed to their host and open on click', async ({ page }) => {
+  await openApp(page, {
+    '/api/settings/cloud': route => json(route, { config: { ftp_servers: [{ host: 'nas.local' }, { host: 'backup.local' }] } }),
+  });
+  await page.locator('nav .tab[data-tab="settings"]').click();
+  const summary = page.locator('.ftp-server summary', { hasText: 'nas.local' });
+  await expect(summary).toBeVisible();
+  await expect(page.locator('.f-host').first()).toBeHidden();
+  await summary.click();
+  await expect(page.locator('.f-host').first()).toBeVisible();
+  await expect(page.locator('.f-host').nth(1)).toBeHidden();
+  await page.locator('#addFtp').click();
+  await expect(page.locator('.f-host').nth(2)).toBeVisible();
 });

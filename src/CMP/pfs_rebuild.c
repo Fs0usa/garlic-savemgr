@@ -115,7 +115,7 @@ int garlic_creation_record_current(const char *path) {
     if (read_result < 0)
         return -1;
     int record_result = legacy_creation_record(path, NULL);
-    logprintf("[GarlicMgr] fresh provenance: read=%d record=%d blocks=%llu fs_ext=%u\n",
+    logprintf("[PManager] fresh provenance: read=%d record=%d blocks=%llu fs_ext=%u\n",
               read_result, record_result, (unsigned long long)actual.block_count, actual.fs_ext);
     return record_result;
 }
@@ -141,7 +141,7 @@ int chives_ppr_create(CreateOpt *opt, const char *path, uint64_t size,
         return -ENOSYS;
     if (physical_sfo && expected && garlic_legacy_geometry_matches(expected) &&
         expected->original_image_size_bytes == size) {
-        logprintf("[GarlicMgr] Physical-SFO create: data=%llu system=0; no CoW conversion\n",
+        logprintf("[PManager] Physical-SFO create: data=%llu system=0; no CoW conversion\n",
                   (unsigned long long)expected->block_count);
         int ret = g_pprCreate(opt, path, 0, size);
         if (ret != 0)
@@ -156,7 +156,7 @@ int chives_ppr_create(CreateOpt *opt, const char *path, uint64_t size,
         !chives_geometry_valid(expected) || expected->block_count > UINT32_MAX ||
         expected->block_count * (uint64_t)expected->block_size_bytes != size) {
         logprintf(
-            "[GarlicMgr] CoW rebuild needs original header fs_ext; re-export chives.json or include PS5IMAGE. No half-size guess used.\n");
+            "[PManager] CoW rebuild needs original header fs_ext; re-export chives.json or include PS5IMAGE. No half-size guess used.\n");
         return -EINVAL;
     }
     uint32_t system_blocks = expected->fs_ext;
@@ -164,7 +164,7 @@ int chives_ppr_create(CreateOpt *opt, const char *path, uint64_t size,
     if (data_blocks < 2 || expected->backup_header_count != 1)
         return -EINVAL;
     uint64_t data_size = (uint64_t)data_blocks * CMP_PFS_NATIVE_BLOCK_BYTES;
-    logprintf("[GarlicMgr] CoW create: data=%u system=%u total=%llu expected fs_ext=0x%x\n",
+    logprintf("[PManager] CoW create: data=%u system=%u total=%llu expected fs_ext=0x%x\n",
               data_blocks, system_blocks, (unsigned long long)expected->block_count, system_blocks);
     int ret = g_pprCreate(opt, path, 0, data_size);
     if (ret != 0)
@@ -186,7 +186,7 @@ int chives_ppr_create(CreateOpt *opt, const char *path, uint64_t size,
     ret = ioctl(fd, CMP_PFS_COW_CONVERT_IOCTL, &arg);
     int saved_errno = errno;
     close(fd);
-    logprintf("[GarlicMgr] Native CoW conversion: ret=%d errno=%d\n", ret, saved_errno);
+    logprintf("[PManager] Native CoW conversion: ret=%d errno=%d\n", ret, saved_errno);
     if (ret != 0)
         return saved_errno ? -saved_errno : -EIO;
     if (chives_verify_created(path, expected) < 0)
@@ -228,10 +228,10 @@ static int legacy_verify_physical_sfo(const char *image, const uint8_t *sfo, uin
             break;
         }
     }
-    logprintf("[GarlicMgr] physical-SFO readback: ok=%d bytes=%d expected=%u geometry=%d protected=%d mismatch=%d\n",
+    logprintf("[PManager] physical-SFO readback: ok=%d bytes=%d expected=%u geometry=%d protected=%d mismatch=%d\n",
               ok, n, size, geometry_ok, protected_ok, mismatch);
     if (mismatch >= 0)
-        logprintf("[GarlicMgr] physical-SFO mismatch: actual=%02x expected=%02x\n",
+        logprintf("[PManager] physical-SFO mismatch: actual=%02x expected=%02x\n",
                   check[mismatch], sfo[mismatch]);
     if (!ok || !geometry_ok || !protected_ok) {
         ps5param_set_error(
@@ -239,7 +239,7 @@ static int legacy_verify_physical_sfo(const char *image, const uint8_t *sfo, uin
         return -EIO;
     }
     logprintf(
-        "[GarlicMgr] Physical-SFO finalized: exact native remount read-back (%u B), fs_ext=0; protected metadata unused\n",
+        "[PManager] Physical-SFO finalized: exact native remount read-back (%u B), fs_ext=0; protected metadata unused\n",
         size);
     return 0;
 }
@@ -258,7 +258,7 @@ int finalize_ps5_sfo(const char *image, const uint8_t *sfo, uint32_t size, int f
         int matches_ok = fresh ? garlic_legacy_sfo_matches_fresh(&actual, sfo, size)
                                : garlic_legacy_sfo_matches(&actual, sfo, size);
         int protected_ok = actual.block_size_bytes != CMP_PFS_NATIVE_BLOCK_BYTES || legacy_protected_region_empty(image);
-        logprintf("[GarlicMgr] physical-SFO checks: creation=%d normalize=%d matches=%d protected=%d\n",
+        logprintf("[PManager] physical-SFO checks: creation=%d normalize=%d matches=%d protected=%d\n",
                   creation_ok, normalize_ok, matches_ok, protected_ok);
         if (!creation_ok || !normalize_ok || !matches_ok || !protected_ok) {
             ps5param_set_error(

@@ -3,15 +3,18 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>GarlicMgr</title>
+  <title>PManager</title>
+  <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0naHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmcnIHZpZXdCb3g9JzAgMCAxMjggMTI4Jz48cmVjdCB3aWR0aD0nMTI4JyBoZWlnaHQ9JzEyOCcgcng9JzI4JyBmaWxsPScjMWE5ZmZmJy8+PHBhdGggZD0nTTQ0IDEwMFYyOGgyNmEyMyAyMyAwIDAgMSAwIDQ2SDQ0JyBmaWxsPSdub25lJyBzdHJva2U9JyMwMzExMWYnIHN0cm9rZS13aWR0aD0nMTQnIHN0cm9rZS1saW5lY2FwPSdyb3VuZCcgc3Ryb2tlLWxpbmVqb2luPSdyb3VuZCcvPjwvc3ZnPg==">
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box }
 
     :root {
-      --bg: #06060e; --s1: #0c0c1a; --bd: #1a1a35;
-      --ac: #0070ff; --ac2: #00bbff; --gl: rgba(0,112,255,.15);
-      --tx: #d0d0e4; --dm: #505068;
-      --ok: #00dd77; --er: #ff2244; --lb: #040408;
+      --bg: #0a0b0d; --s1: #121417; --bd: #262a31;
+      --btn: #1a1d22; --btn-h: #22262d; --btn-bd: #343a43;
+      --on: #03111f; --rail: 96px;
+      --ac: #1a9fff; --ac2: #1a9fff; --gl: rgba(26,159,255,.14);
+      --tx: #f2f4f7; --dm: #9aa3af;
+      --ok: #4cd37f; --er: #ff8a80; --lb: #0d0f12;
     }
 
     body {
@@ -25,37 +28,7 @@
     ::-webkit-scrollbar-track { background: transparent }
     ::-webkit-scrollbar-thumb { background: var(--bd); border-radius: 3px }
 
-    .online-page { padding: 28px; width: 100%; max-width: 1240px; margin: 0 auto }
-    .online-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px }
-    .online-heading h2 { font-size: 20px; margin-bottom: 8px }
-    .online-heading p { color: var(--tx); opacity: .75; font-size: 12px; line-height: 1.7 }
-    .online-heading a { color: var(--ac2) }
-    .online-search { width: 100%; background: var(--s1); border: 1px solid var(--bd); border-radius: 10px; color: var(--tx); padding: 12px; margin-bottom: 12px }
-    #online-status { font-size: 12px; line-height: 1.6; margin-bottom: 12px; color: var(--ac2) }
-    #online-list { display: flex; flex-direction: column; gap: 18px }
-    .online-row { border: 1px solid var(--bd); border-radius: 14px; background: var(--s1); overflow: hidden; flex-shrink: 0 }
-    .online-card-header { display: flex; align-items: center; gap: 16px; padding: 18px 20px; background: linear-gradient(110deg, rgba(0,112,255,.07), transparent); border-bottom: 1px solid var(--bd) }
-    .online-icon { position: relative; flex-shrink: 0; width: 86px; height: 64px; border: 1px solid var(--bd); border-radius: 8px; overflow: hidden; background: var(--bd); display: grid; place-items: center }
-    .online-icon img { position: absolute; width: 100%; height: 100%; object-fit: contain; background: var(--s1) }
-    .online-icon img[hidden] { display: none }
-    .online-icon span { font-size: 12px; color: var(--tx) }
-    .online-game { flex: 1; min-width: 0 }
-    .online-game strong { display: block; font-size: 15px; line-height: 1.5; margin-bottom: 7px; overflow-wrap: anywhere }
-    .online-badge { display: inline-block; font-size: 10px; font-weight: 700; background: #123b69; color: #98d5ff; padding: 3px 7px; border-radius: 5px; vertical-align: middle }
-    .online-save-count { font-size: 11px; color: #8d9cb5; white-space: nowrap }
-    .online-save { display: flex; align-items: center; gap: 16px; padding: 18px 20px }
-    .online-save + .online-save { border-top: 1px solid var(--bd) }
-    .online-save:hover { background: rgba(0,112,255,.035) }
-    .online-save-number { display: grid; place-items: center; width: 28px; height: 28px; flex-shrink: 0; border: 1px solid var(--bd); border-radius: 8px; font-size: 11px; color: #8d9cb5; font-variant-numeric: tabular-nums }
-    .online-descriptions p { flex: 1; min-width: 0; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere }
-    .online-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0 }
-    .online-actions button { white-space: nowrap }
-    .online-actions .bbtn { background: transparent; border: 1px solid #244978; color: #a6ceff }
-    .online-card-message { padding: 20px; font-size: 12px; color: #8d9cb5; display: flex; align-items: center; gap: 12px }
-    .online-actions .bbtn, .online-descriptions > .bbtn { margin: 0 }
-    .online-actions .bbtn:disabled { opacity: .35; cursor: default }
-    .online-error { color: var(--er) }
-    .online-empty { padding: 24px; text-align: center }
+    .title-tag { display: inline-block; font-size: 10px; font-weight: 700; background: #123b69; color: #98d5ff; padding: 3px 7px; border-radius: 5px; vertical-align: middle }
     .ct.import-stage { padding: 24px; align-items: center }
     .import-stage .drop { margin: auto; flex-shrink: 0; width: 100%; max-width: 520px; padding: 32px; border: 1px solid var(--bd); border-radius: 16px; background: var(--s1); text-align: center }
     .import-symbol { display: grid; place-items: center; width: 54px; height: 54px; margin: 0 auto 20px; border-radius: 50%; background: var(--gl); color: var(--ac2); font-size: 26px }
@@ -64,61 +37,9 @@
     .import-stage h2 { font-size: 19px; margin-bottom: 12px; color: var(--tx) }
     .import-detail { font-size: 13px; line-height: 1.9; color: #93a2ba; overflow-wrap: anywhere }
     .import-detail strong { color: var(--tx) }
-    .import-detail .online-badge { margin: 10px 4px }
+    .import-detail .title-tag { margin: 10px 4px }
     .import-result-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; margin-top: 24px }
     .import-result-actions .bbtn { margin: 0 }
-    @media (max-width: 768px) {
-      .online-page { padding: 16px }
-      .online-card-header { padding: 14px; gap: 12px; flex-wrap: wrap }
-      .online-icon { width: 72px; height: 54px }
-      .online-game strong { font-size: 13px }
-      .online-save-count { margin-left: auto }
-      .online-save { flex-wrap: wrap; padding: 16px 14px; gap: 10px }
-      .online-actions { width: 100%; padding-left: 38px; flex-wrap: wrap }
-    }
-
-    /* ── Nav ─────────────────────────────────────────── */
-    nav {
-      height: 48px; background: var(--s1);
-      border-bottom: 1px solid var(--bd);
-      display: flex; align-items: center;
-      padding: 0 20px; gap: 6px;
-      flex-shrink: 0; position: relative;
-    }
-    nav::after {
-      content: ''; position: absolute; bottom: 0; left: 0; right: 0; height: 1px;
-      background: linear-gradient(90deg, transparent, var(--ac), transparent); opacity: .3;
-    }
-
-    .logo {
-      font-size: 14px; font-weight: 800; letter-spacing: 3px;
-      text-transform: uppercase; margin-right: 20px;
-      background: linear-gradient(135deg, var(--ac), var(--ac2));
-      -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text;
-    }
-
-    .tab {
-      background: none; border: 1px solid transparent; color: var(--dm);
-      font-size: 11px; font-weight: 600; padding: 5px 14px;
-      cursor: pointer; border-radius: 16px; transition: all .2s;
-      letter-spacing: .5px; text-transform: uppercase;
-    }
-    .tab:hover { color: var(--tx); border-color: var(--bd) }
-    .tab.active {
-      color: #fff; background: var(--ac); border-color: var(--ac);
-      box-shadow: 0 0 12px var(--gl);
-    }
-
-    .spacer { flex: 1 }
-
-    .shut {
-      background: none; border: 1px solid var(--er); color: var(--er);
-      padding: 5px 12px; border-radius: 16px; cursor: pointer;
-      font-size: 10px; font-weight: 700;
-      letter-spacing: .5px; text-transform: uppercase; transition: all .2s;
-    }
-    .shut:hover { background: var(--er); color: #fff }
-
     /* ── Layout ──────────────────────────────────────── */
     .main { flex: 1; display: flex; overflow: hidden }
     .main.full .left { display: none }
@@ -138,14 +59,13 @@
 
     /* ── Platform tabs ────────────────────────────────── */
     .ptab {
-      background: none; border: 1px solid var(--bd); color: var(--dm);
-      font-size: 13px; font-weight: 700; padding: 3px 12px;
-      cursor: pointer; letter-spacing: .5px; text-transform: uppercase; transition: all .2s;
+      background: var(--btn); border: 1px solid var(--btn-bd); color: var(--tx);
+      font-size: 13px; font-weight: 700; padding: 6px 14px; cursor: pointer;
     }
-    .ptab:first-of-type { border-radius: 10px 0 0 10px }
-    .ptab:last-of-type { border-radius: 0 10px 10px 0 }
-    .ptab.active { color: #fff; background: var(--ac); border-color: var(--ac) }
-    .ptab:hover:not(.active) { color: var(--tx) }
+    .ptab:first-of-type { border-radius: 6px 0 0 6px }
+    .ptab:last-of-type { border-radius: 0 6px 6px 0 }
+    .ptab:hover { background: var(--btn-h) }
+    .ptab.active { color: #fff; background: #0062e0; border-color: var(--ac2) }
 
     /* ── Save list ───────────────────────────────────── */
     .svs { flex: 1; overflow-y: auto }
@@ -154,7 +74,7 @@
       padding: 10px 14px; border-bottom: 1px solid rgba(26,26,53,.5);
       cursor: pointer; transition: all .15s; border-left: 2px solid transparent;
     }
-    .sv:hover { background: rgba(255,255,255,.02) }
+    .sv:hover { background: #171a30 }
     .sv.sel {
       background: rgba(0,112,255,.08); border-left-color: var(--ac);
       box-shadow: inset 3px 0 8px -3px var(--gl);
@@ -164,11 +84,11 @@
       font-size: 11px; color: var(--dm); margin-top: 2px;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .badge { display:inline-block; font-size:9px; font-weight:700; padding:1px 5px; border-radius:3px; float:right; margin-left:6px }
-    .badge-ps4 { background:#1e6fbf; color:#fff }
-    .badge-ps5 { background:#1a8a3f; color:#fff }
-    .badge-bu { background:#c89b00; color:#000 }
-    .badge-usb { background:#8b5cf6; color:#fff }
+    .badge { display:inline-block; font-size:9px; font-weight:600; padding:0 4px; border:1px solid; border-radius:2px; float:right; margin-left:6px; letter-spacing:.5px; cursor:inherit }
+    .badge-ps4 { color:#7db8f0 }
+    .badge-ps5 { color:#73cf93 }
+    .badge-bu { color:#e0bd4a }
+    .badge-usb { color:#b79cff }
 
     .bulk-bar {
       display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
@@ -182,13 +102,10 @@
     }
     .bulk-bar .bulk-count { font-size: 10px; color: var(--dm); min-width: 72px }
     .bulk-bar .bulk-btn {
-      background: var(--bd); border: none; color: var(--tx);
-      font-size: 9px; font-weight: 700; padding: 5px 8px; border-radius: 10px;
-      cursor: pointer; letter-spacing: .3px; text-transform: uppercase;
+      background: var(--btn); border: 1px solid var(--btn-bd); color: var(--tx);
+      font-size: 11px; font-weight: 600; padding: 6px 9px; border-radius: 6px; cursor: pointer;
     }
-    .bulk-bar .bulk-btn:hover:not(:disabled) { background: var(--gl); color: #fff }
-    .bulk-bar .bulk-btn:disabled { opacity: .35; cursor: default }
-    .bulk-bar .bulk-btn.grn { background: rgba(0,180,90,.25); color: #6f6 }
+    .bulk-bar .bulk-btn:hover:not(:disabled) { background: var(--btn-h) }
     .sv .bulk-cb {
       margin: 0 8px 0 0; accent-color: var(--ac); width: 14px; height: 14px;
       vertical-align: middle; flex-shrink: 0;
@@ -205,23 +122,25 @@
       flex-shrink: 0; min-height: 40px;
     }
 
-    .btn {
-      background: var(--ac); color: #fff; border: none;
-      padding: 6px 16px; border-radius: 16px; cursor: pointer;
-      font-size: 11px; font-weight: 700; letter-spacing: .4px;
-      text-transform: uppercase; transition: all .2s;
+    /* Buttons: every button is bordered and filled. Solid blue = main action,
+       grey = other actions, red outline = destructive. */
+    .btn, .bbtn {
+      background: var(--btn); color: var(--tx); border: 1px solid var(--btn-bd);
+      padding: 8px 14px; border-radius: 6px; cursor: pointer;
+      font-size: 12px; font-weight: 600;
     }
-    .btn:hover { box-shadow: 0 0 12px var(--gl); filter: brightness(1.1) }
-    .btn:disabled { opacity: .25; cursor: not-allowed; box-shadow: none; filter: none }
-    .btn.red { background: var(--er) }
-    .btn.grn { background: var(--ok); color: #000 }
+    .btn:hover, .bbtn:hover { background: var(--btn-h) }
+    .btn.grn, .bbtn.pri { background: #0062e0; border-color: var(--ac2); color: #fff }
+    .btn.grn:hover, .bbtn.pri:hover { background: #0a74ff }
+    .btn.red { background: transparent; border-color: var(--er); color: #ff6b81 }
+    .btn.red:hover { background: #c4142f; color: #fff }
 
     /* ── Content area ────────────────────────────────── */
     .ct { flex: 1; overflow-y: auto; display: flex; flex-direction: column }
     .ct.ctr { align-items: center; justify-content: center }
 
     .drop {
-      border: 2px dashed var(--bd); border-radius: 12px;
+      border: 2px dashed var(--btn-bd); border-radius: 12px;
       display: flex; flex-direction: column; align-items: center; justify-content: center;
       padding: 32px 48px; transition: all .2s; gap: 10px;
       max-width: 380px; width: 90%;
@@ -232,41 +151,27 @@
     .dlbl { color: var(--dm); font-size: 12px; text-align: center; line-height: 1.6 }
     .dlbl b { color: var(--tx) }
 
-    .bbtn {
-      background: var(--ac); color: #fff; border: none;
-      padding: 8px 24px; border-radius: 16px; cursor: pointer;
-      font-size: 11px; font-weight: 700; letter-spacing: .4px;
-      text-transform: uppercase; transition: all .2s; margin-top: 4px;
-    }
-    .bbtn:hover { box-shadow: 0 0 12px var(--gl); filter: brightness(1.1) }
+    .bbtn { padding: 9px 22px; margin-top: 4px }
 
     .dlnk {
-      display: inline-block; padding: 10px 24px;
-      background: var(--ok); color: #000; border-radius: 16px;
-      text-decoration: none; font-weight: 700; font-size: 12px;
-      letter-spacing: .4px; text-transform: uppercase;
-      transition: all .2s; margin-top: 8px;
+      display: inline-block; padding: 10px 22px; margin-top: 8px;
+      background: #0062e0; color: #fff; border: 1px solid var(--ac2); border-radius: 6px;
+      text-decoration: none; font-weight: 600; font-size: 12px;
     }
-    .dlnk:hover { filter: brightness(1.1); box-shadow: 0 0 12px rgba(0,221,119,.3) }
+    .dlnk:hover { background: #0a74ff }
 
     /* ── File listing ────────────────────────────────── */
-    .fi { padding: 6px 16px; font-size: 14px; color: var(--tx); display: flex; align-items: center }
+    .fi { padding: 7px 16px; font-size: 14px; color: var(--tx); display: flex; align-items: center; border-bottom: 1px solid rgba(43,45,77,.5) }
+    .fi[onclick]:hover { background: #171a30 }
     .fi.dir { color: var(--ac2); font-weight: 600; cursor: pointer }
     .fi .sz { color: var(--dm); font-size: 12px; margin-left: auto }
-    .dir-dots {
-      color: var(--dm); font-size: 18px;
-      cursor: pointer; padding: 0 4px; margin-left: 6px;
-      opacity: .3; transition: opacity .15s; border-radius: 4px;
+    .dir-dots, .title-dots {
+      display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+      width: 28px; height: 24px; margin-left: 8px; vertical-align: middle;
+      background: var(--btn); border: 1px solid var(--btn-bd); border-radius: 6px;
+      color: var(--tx); font: 700 15px/1 sans-serif; cursor: pointer;
     }
-    .fi.dir:hover .dir-dots { opacity: .7 }
-    .dir-dots:hover { opacity: 1 !important; color: var(--tx); background: rgba(255,255,255,.05) }
-    .title-dots {
-      color: var(--dm); font-size: 18px;
-      cursor: pointer; padding: 0 4px; margin-left: 6px;
-      opacity: .7; transition: opacity .15s; border-radius: 4px;
-    }
-    .sv:hover .title-dots { opacity: .9 }
-    .title-dots:hover { opacity: 1 !important; color: var(--tx); background: rgba(255,255,255,.05) }
+    .dir-dots:hover, .title-dots:hover { background: var(--btn-h); border-color: var(--ac2) }
 
     .empty { padding: 40px; text-align: center; color: var(--dm); font-size: 12px; letter-spacing: .3px }
     .dh { padding: 16px; text-align: center; color: var(--dm); font-size: 11px; opacity: .4; margin-top: auto }
@@ -314,14 +219,12 @@
     .modal p { font-size: 12px; color: var(--dm); margin-bottom: 20px; word-break: break-all }
     .modal .btns { display: flex; gap: 8px; justify-content: flex-end }
     .modal .btns button {
-      padding: 8px 20px; border: none; border-radius: 16px;
-      font-size: 11px; font-weight: 700; letter-spacing: .4px;
-      text-transform: uppercase; cursor: pointer; transition: all .2s;
+      padding: 8px 18px; border: 1px solid var(--btn-bd); border-radius: 6px;
+      font-size: 12px; font-weight: 600; cursor: pointer;
     }
-    .modal .mbtn-r { background: var(--er); color: #fff }
-    .modal .mbtn-r:hover { filter: brightness(1.2) }
-    .modal .mbtn-s { background: var(--bd); color: var(--tx) }
-    .modal .mbtn-s:hover { background: var(--dm) }
+    .modal .mbtn-r { background: #c4142f; color: #fff }
+    .modal .mbtn-s { background: var(--btn); color: var(--tx) }
+    .modal .btns button:hover { filter: brightness(1.2) }
 
     .sfo-panel { flex: 1; min-height: 0; overflow: auto; padding: 20px }
     .sfo-summary { display: flex; flex-wrap: wrap; gap: 18px 28px; padding: 20px; margin-bottom: 20px; background: var(--s1); border: 1px solid var(--bd); border-radius: 12px }
@@ -347,13 +250,11 @@
       border-bottom: 1px solid var(--bd); flex-shrink: 0;
     }
     .editor-bar .ebtn {
-      background: none; border: 1px solid var(--bd); color: var(--dm);
-      font-size: 11px; font-weight: 600; padding: 4px 14px;
-      cursor: pointer; border-radius: 12px; transition: all .2s;
-      letter-spacing: .4px; text-transform: uppercase;
+      background: var(--btn); border: 1px solid var(--btn-bd); color: var(--tx);
+      font-size: 12px; font-weight: 600; padding: 6px 12px; cursor: pointer; border-radius: 6px;
     }
-    .editor-bar .ebtn:hover { color: var(--tx); border-color: var(--tx) }
-    .editor-bar .ebtn.eact { color: #fff; background: var(--ac); border-color: var(--ac) }
+    .editor-bar .ebtn:hover { background: var(--btn-h) }
+    .editor-bar .ebtn.eact { color: #fff; background: #0062e0; border-color: var(--ac2) }
     .editor-bar .ename {
       font-size: 12px; color: var(--tx); font-weight: 600;
       flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -429,7 +330,7 @@
       padding: 7px 14px; font-size: 12px; cursor: pointer;
       transition: background .1s;
     }
-    .ctx-menu div:hover { background: rgba(255,255,255,.05) }
+    .ctx-menu div:hover { background: var(--btn-h) }
     .ctx-menu .ctx-del { color: var(--er) }
 
     /* ── Options dropdown ────────────────────────────── */
@@ -446,7 +347,7 @@
       padding: 9px 16px; font-size: 12px; cursor: pointer;
       transition: background .1s; white-space: nowrap;
     }
-    .opts-menu div:hover { background: rgba(255,255,255,.05) }
+    .opts-menu div:hover { background: var(--btn-h) }
 
     /* ── Progress bar ────────────────────────────────── */
     .prog {
@@ -462,30 +363,6 @@
       font-family: 'SF Mono', Consolas, monospace;
     }
 
-    /* ── Hamburger button (mobile only) ─────────────── */
-    .hamburger {
-      display: none; background: none; border: 1px solid var(--bd);
-      color: var(--tx); padding: 6px 8px; border-radius: 6px;
-      cursor: pointer; font-size: 18px; line-height: 1;
-    }
-
-    /* ── Mobile menu overlay ────────────────────────── */
-    .mob-menu {
-      display: none; position: fixed; top: 48px; left: 0; right: 0;
-      background: var(--s1); border-bottom: 1px solid var(--bd);
-      z-index: 50; flex-direction: column; padding: 8px 0;
-      box-shadow: 0 8px 24px rgba(0,0,0,.5);
-    }
-    .mob-menu.open { display: flex }
-    .mob-menu .tab {
-      border-radius: 0; padding: 12px 20px; text-align: left;
-      font-size: 13px; border: none;
-    }
-    .mob-menu .tab.active { border-radius: 0 }
-    .mob-menu .shut {
-      margin: 8px 16px; text-align: center;
-    }
-
     /* ── Drawer toggle (mobile browse) ──────────────── */
     .drawer-toggle {
       display: none; padding: 10px 16px; background: var(--s1);
@@ -498,9 +375,6 @@
 
     /* ── Mobile ─────────────────────────────────────── */
     @media (max-width: 768px) {
-      .hamburger { display: block }
-      nav .tab, nav .shut { display: none }
-
       .main { flex-direction: column }
       .main .left {
         width: 100%; min-width: 0; border-right: none;
@@ -534,9 +408,9 @@
       margin-right: 12px;
     }
     .user-btn {
-      background: none; border: 1px solid var(--bd); color: var(--tx);
-      font-size: 11px; font-weight: 600; padding: 4px 10px;
-      cursor: pointer; border-radius: 12px; transition: all .2s;
+      background: var(--btn); border: 1px solid var(--btn-bd); color: var(--tx);
+      font-size: 12px; font-weight: 600; padding: 7px 11px;
+      cursor: pointer; border-radius: 6px; transition: all .2s;
       display: flex; align-items: center; gap: 4px;
     }
     .user-btn:hover { border-color: var(--ac); color: var(--ac) }
@@ -553,60 +427,215 @@
     }
     .user-dd div:hover { background: var(--gl) }
     .user-dd div.active { color: var(--ac); font-weight: 700 }
+
+    /* ── Shared states ───────────────────────────────── */
+    .btn small, .bulk-btn small { display: block; font-size: 10px; font-weight: 400; opacity: .8; margin-top: 2px }
+    .bulk-hint { width: 100%; font-size: 11px; color: var(--dm) }
+    .bulk-acts { display: none; flex-direction: column; gap: 6px; width: 100% }
+    .bulk-bar.has-sel .bulk-acts { display: flex }
+    .bulk-bar { max-height: 55%; overflow-y: auto }
+    .bulk-bar .bulk-btn.pri { background: #0062e0; border-color: var(--ac2); color: #fff }
+    .bulk-bar .bulk-btn { width: 100%; text-align: left }
+    .cat { margin-bottom: 20px; border: 1px solid var(--bd); border-radius: 12px; background: var(--s1); overflow: hidden }
+    .cat summary { padding: 18px 20px; cursor: pointer; font-size: 14px; font-weight: 700; background: var(--btn) }
+    .cat summary:hover { background: var(--btn-h) }
+    .cat summary small { display: block; margin: 4px 0 0 16px; font-size: 11px; font-weight: 400; color: var(--dm) }
+    .cat-body { padding: 8px 20px 24px }
+    .cat-body .field { display: block; margin-top: 20px; font-size: 11px; font-weight: 700; color: var(--dm); text-transform: uppercase; letter-spacing: .8px }
+    .cat-body :is(input:not([type=checkbox]), select, textarea) { display: block; width: 100%; margin-top: 8px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--bd); border-radius: 8px; color: var(--tx); font: 13px monospace }
+    .cat-body .check { display: flex; align-items: center; gap: 10px; margin-top: 22px; font-size: 13px; font-weight: 600; cursor: pointer }
+    .cat-body .check input { width: 16px; height: 16px; accent-color: var(--ac) }
+    .cat-body .help { margin-top: 10px; font-size: 11px; line-height: 1.7; color: var(--dm) }
+    .cat-body .help a { color: var(--ac2) }
+    .cat-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 24px }
+    .ftp-server { margin-top: 16px; padding: 0 16px 18px; border: 1px solid var(--bd); border-radius: 10px }
+    .ftp-server > button { margin-top: 18px }
+    .cat .ftp-server summary { display: flex; align-items: center; gap: 10px; margin: 0 -16px; padding: 14px 16px; background: transparent; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; list-style: none }
+    .cat details.ftp-server summary::after { content: "\25BE"; margin-left: auto; color: var(--dm) }
+    .cat details.ftp-server[open] summary::after { content: "\25B4" }
+    .cat .ftp-server:not([open]) { padding-bottom: 0 }
+    .save-bar { position: sticky; bottom: 0; padding: 14px 0; background: var(--bg) }
+    .drawer-toggle { background: var(--btn); border-bottom: 1px solid var(--btn-bd); color: var(--tx) }
+    button:disabled, button:disabled:hover {
+      background: transparent !important; border: 1px dashed var(--bd) !important;
+      color: #6c6e8c !important; cursor: not-allowed; filter: none;
+    }
+    .tb:empty { display: none }
+    :is(button, a, input, select, textarea):focus-visible { outline: 2px solid #fff; outline-offset: 2px }
+
+    /* ── Layout and theme ────────────────────────────────
+       Visual style inspired by maxjivi05/PS5-Tools (GPL-3.0). */
+    body { background: var(--bg); padding-left: var(--rail); font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif }
+    svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round }
+
+    nav { position: fixed; top: 0; bottom: 0; left: 0; width: var(--rail); z-index: 50; display: flex; flex-direction: column; gap: 4px; padding: 14px 8px; background: var(--s1); border-right: 1px solid var(--bd); overflow-y: auto }
+    .logo { align-self: center; display: grid; place-items: center; width: 40px; height: 40px; margin-bottom: 10px; border-radius: 12px; background: var(--ac); color: var(--on); font-size: 20px; font-weight: 800; flex-shrink: 0 }
+    nav .tab { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 60px; flex-shrink: 0; padding: 6px 2px; border: 0; border-radius: 14px; background: transparent; color: var(--dm); font: 600 11px/1.2 inherit; font-family: inherit; cursor: pointer }
+    nav .tab:hover { background: var(--btn); color: var(--tx) }
+    nav .tab.active { background: var(--gl); color: var(--ac) }
+    nav .tab.active::before { content: ""; position: absolute; left: 0; top: 25%; bottom: 25%; width: 3px; border-radius: 0 3px 3px 0; background: var(--ac) }
+    .spacer { flex: 1 }
+    .ver { text-align: center; font-size: 10px; color: var(--dm) }
+
+    .topbar { display: flex; align-items: center; gap: 12px; flex-shrink: 0; padding: 14px 24px; border-bottom: 1px solid var(--bd) }
+    .topbar h1 { flex: 1; font-size: 22px; letter-spacing: -.01em }
+    .user-sel { margin: 0 }
+    .user-dd { left: auto; right: 0; border-radius: 12px }
+
+    .btn, .bbtn, .dlnk, .shut, .user-btn { border-radius: 12px; font-size: 13px }
+    .btn, .bbtn, .user-btn, .shut { min-height: 44px; padding: 8px 16px }
+    .btn.grn, .bbtn.pri, .dlnk, .bulk-bar .bulk-btn.pri, .editor-bar .ebtn.eact, .ptab.active { background: var(--ac); border-color: transparent; color: var(--on) }
+    .btn.grn:hover, .bbtn.pri:hover, .dlnk:hover, .bulk-bar .bulk-btn.pri:hover:not(:disabled) { background: #3aadff }
+    .btn.red, .shut { background: transparent; border: 1px solid rgba(255,138,128,.45); color: var(--er) }
+    .btn.red:hover, .shut:hover { background: rgba(255,138,128,.1); color: var(--er) }
+    button:active:not(:disabled) { transform: scale(.97) }
+    .dir-dots, .title-dots { border-radius: 8px; width: 34px; height: 30px }
+
+    .left { width: 340px; background: var(--s1) }
+    .shdr { padding: 12px 16px }
+    .ptab { min-height: 36px }
+    .ptab:first-of-type { border-radius: 10px 0 0 10px }
+    .ptab:last-of-type { border-radius: 0 10px 10px 0 }
+    .bulk-bar .bulk-btn { border-radius: 12px; padding: 9px 12px; font-size: 12px }
+    .sv { margin: 0 8px; padding: 10px 8px; border: 0; border-bottom: 1px solid var(--bd) }
+    .sv:hover { background: var(--btn) }
+    .sv.sel { background: var(--gl); border-radius: 12px; box-shadow: inset 3px 0 0 var(--ac) }
+    .sv .sv-row { align-items: center }
+    .sv .tid { font-size: 13px }
+    .thumb { display: grid; place-items: center; flex-shrink: 0; width: 44px; height: 44px; margin-right: 12px; border-radius: 12px; background: var(--gl); color: var(--ac); font-size: 16px; font-weight: 700 }
+    .badge { border: 0; border-radius: 999px; padding: 1px 8px; background: var(--btn-h) }
+
+    .tb { background: var(--bg) }
+    .fi { min-height: 48px }
+    .drop { border: 1px dashed var(--btn-bd); border-radius: 16px; background: var(--s1) }
+    .drop.over { background: var(--gl) }
+    input[type=text], input[type=password], input[type=number], input[type=search], select, textarea:not(.text-plain) { border-radius: 12px }
+    .logw { height: 130px }
+    .modal, .ctx-menu, .opts-menu { border-radius: 16px; border-color: var(--btn-bd) }
+
+    .cat { border-radius: 16px }
+    .cat summary { display: flex; align-items: center; flex-wrap: wrap; background: transparent; font-size: 15px; list-style: none }
+    .cat summary::-webkit-details-marker { display: none }
+    .cat summary::after { content: "\25BE"; margin-left: auto; color: var(--dm) }
+    .cat[open] summary::after { content: "\25B4" }
+    .cat summary small { order: 3; width: 100%; margin-left: 0 }
+    .cat-body .field { text-transform: none; letter-spacing: 0; font-size: 13px; font-weight: 500 }
+    .cat-body :is(input:not([type=checkbox]), select, textarea) { min-height: 48px; border-color: var(--btn-bd); border-radius: 12px; font-family: inherit }
+    .cat-body .check { justify-content: space-between; flex-direction: row-reverse }
+    .cat-body .check input { appearance: none; -webkit-appearance: none; position: relative; flex-shrink: 0; width: 52px; height: 30px; border-radius: 999px; background: var(--btn-h); box-shadow: inset 0 0 0 1px var(--btn-bd); cursor: pointer }
+    .cat-body .check input::after { content: ""; position: absolute; top: 4px; left: 4px; width: 22px; height: 22px; border-radius: 50%; background: #c9ced6; transition: left .2s }
+    .cat-body .check input:checked { background: var(--ac) }
+    .cat-body .check input:checked::after { left: 26px; background: var(--on) }
+
+    /* ── Backup queue progress ───────────────────────── */
+    .home { width: 100%; max-width: 1100px; margin: 0 auto; padding: 20px 24px 40px }
+    .home-head { display: flex; align-items: center; justify-content: space-between; margin: 12px 0 14px }
+    .home-head h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .12em; color: var(--dm) }
+    .widgets { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)) }
+    .widget { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 20px; border: 1px solid var(--bd); border-radius: 16px; background: var(--s1) }
+    .widget h2 { font-size: 16px; overflow-wrap: anywhere }
+    .widget p, .home .help { font-size: 12px; line-height: 1.6; color: var(--dm) }
+    .widget .btn, .widget .dlnk { margin-top: auto }
+    .link-form, .payload-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
+    .link-form { margin-top: 16px }
+    .home input { min-height: 44px; padding: 0 12px; background: var(--bg); border: 1px solid var(--btn-bd); border-radius: 12px; color: var(--tx) }
+    .home input[type=number] { width: 110px }
+    .payloads { margin-top: 10px; border: 1px solid var(--bd); border-radius: 16px; background: var(--s1); padding: 4px 16px }
+    .payloads > .help { padding: 14px 0 }
+    .payload-row { padding: 12px 0; border-bottom: 1px solid var(--bd) }
+    .payload-row:last-child { border-bottom: 0 }
+    .payload-name { flex: 1; min-width: 160px; overflow-wrap: anywhere }
+    .payload-name small { display: block; font-size: 11px; color: var(--dm) }
+    .home .dlnk { margin-top: 0 }
+
+    .logw[hidden] { display: none }
+    .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
+    .logs-page .cat-actions { margin-top: 0 }
+    .logs-page .help { min-height: 18px; margin: 8px 0; font-size: 12px; color: var(--dm) }
+    .logs-page pre { flex: 1; min-height: 0; overflow: auto; padding: 16px; border: 1px solid var(--bd); border-radius: 16px; background: var(--lb); font: 12px/1.7 'SF Mono', Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text }
+
+    .jobbar { position: fixed; right: 20px; bottom: 20px; z-index: 60; width: min(400px, calc(100vw - 40px)); padding: 14px 16px; border-radius: 14px; background: var(--btn); border: 1px solid var(--btn-bd); box-shadow: 0 16px 40px rgba(0,0,0,.5) }
+    .jobbar[hidden] { display: none }
+    .job-head { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 14px }
+    .job-head span:first-child { flex: 1 }
+    .job-msg { margin: 4px 0 10px; font-size: 12px; color: var(--dm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+    .job-track { height: 8px; border-radius: 999px; background: var(--btn-h); overflow: hidden }
+    .job-fill { height: 100%; width: 0; border-radius: inherit; background: var(--ac); transition: width .35s }
+    .jobbar.ok .job-fill { background: var(--ok) }
+    .jobbar.err .job-fill { background: var(--er) }
+    #jobClose { min-height: 32px; padding: 4px 10px }
+
+    .left { width: 360px }
+    .thumb { width: 36px; height: 36px; margin-right: 10px; border-radius: 10px; font-size: 14px }
+    .bulk-bar { max-height: none; gap: 6px }
+    .bulk-bar .bulk-btn { width: calc(50% - 3px); min-height: 48px }
+    .bulk-bar #bkAll { width: 100% }
+    .bulk-bar.has-sel .bulk-acts { flex-direction: row; flex-wrap: wrap }
+    .bulk-acts .bulk-btn { flex: 1 }
+
+    @media (max-width: 768px) {
+      .main .left { max-height: 60vh; overflow-y: auto }
+      body { padding-left: 0; padding-bottom: 68px }
+      nav { top: auto; right: 0; width: auto; height: 68px; flex-direction: row; gap: 2px; padding: 4px; border-right: 0; border-top: 1px solid var(--bd) }
+      nav .logo, nav .spacer, nav .ver { display: none }
+      nav .tab { flex: 1; min-width: 0; min-height: 0; font-size: 10px }
+      nav .tab.active::before { left: 30%; right: 30%; top: auto; bottom: 0; width: auto; height: 3px }
+      .topbar { padding: 10px 12px; gap: 8px }
+      .topbar h1 { font-size: 18px }
+      .left { width: 100% }
+      .logw { height: 90px }
+      .jobbar { right: 12px; left: 12px; width: auto; bottom: 80px }
+    }
   </style>
 </head>
 <body>
 
 <!-- ── Navigation ──────────────────────────────────── -->
-<nav>
-  <span class="logo">GARLICMGR</span>
+<nav aria-label="Sections">
+  <span class="logo" title="PManager">P</span>
+  <button class="tab active" data-tab="home" onclick="switchTab('home')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/></svg><span>Home</span></button>
+  <button class="tab" data-tab="browse" onclick="switchTab('browse')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span>Saves</span></button>
+  <button class="tab" data-tab="decrypt" onclick="switchTab('decrypt')"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/></svg><span>Decrypt</span></button>
+  <button class="tab" data-tab="encrypt" onclick="switchTab('encrypt')"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Encrypt</span></button>
+  <button class="tab" data-tab="resign" onclick="switchTab('resign')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="M13 7l4 4"/></svg><span>Resign</span></button>
+  <button class="tab" data-tab="import" onclick="switchTab('import')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg><span>Import</span></button>
+  <button class="tab" data-tab="logs" onclick="switchTab('logs')"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg><span>Logs</span></button>
+  <button class="tab" data-tab="settings" onclick="switchTab('settings')"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg><span>Settings</span></button>
+  <span class="spacer"></span>
+  <span class="ver">__VERSION__</span>
+</nav>
+<header class="topbar">
+  <h1 id="pageTitle">Home</h1>
   <div class="user-sel" id="usersel">
-    <button class="user-btn" onclick="toggleUserDD()"><span id="curuser" data-i18n="common.loading">Loading...</span> <span class="arrow">&#9662;</span></button>
+    <button class="user-btn" onclick="toggleUserDD()"><span id="curuser">Loading...</span> <span class="arrow">&#9662;</span></button>
     <div class="user-dd" id="userdd"></div>
   </div>
-  <button class="tab active" data-tab="browse" data-i18n="nav.browse" onclick="switchTab('browse')">Browse</button>
-  <button class="tab" data-tab="decrypt" data-i18n="nav.decrypt" onclick="switchTab('decrypt')">Decrypt</button>
-  <button class="tab" data-tab="encrypt" data-i18n="nav.encrypt" onclick="switchTab('encrypt')">Encrypt</button>
-  <button class="tab" data-tab="resign" data-i18n="nav.resign" onclick="switchTab('resign')">Resign</button>
-  <button class="tab" data-tab="import" data-i18n="nav.import" onclick="switchTab('import')">Import</button>
-  <button class="tab" data-tab="online" onclick="switchTab('online')">Online Saves</button>
-  <button class="tab" data-tab="settings" data-i18n="nav.settings" onclick="switchTab('settings')">Settings</button>
-  <span class="spacer"></span>
-  <button class="shut" data-i18n="nav.kill" onclick="shutdown()">Kill GarlicMgr</button>
-  <span style="font-size:10px;color:#ffeb3b;margin-left:4px">__VERSION__</span>
-  <button class="hamburger" onclick="toggleMenu()">&#9776;</button>
-</nav>
-<div class="mob-menu" id="mobmenu">
-  <button class="tab active" data-tab="browse" data-i18n="nav.browse" onclick="switchTab('browse')">Browse</button>
-  <button class="tab" data-tab="decrypt" data-i18n="nav.decrypt" onclick="switchTab('decrypt')">Decrypt</button>
-  <button class="tab" data-tab="encrypt" data-i18n="nav.encrypt" onclick="switchTab('encrypt')">Encrypt</button>
-  <button class="tab" data-tab="resign" data-i18n="nav.resign" onclick="switchTab('resign')">Resign</button>
-  <button class="tab" data-tab="import" data-i18n="nav.import" onclick="switchTab('import')">Import</button>
-  <button class="tab" data-tab="online" onclick="switchTab('online')">Online Saves</button>
-  <button class="tab" data-tab="settings" data-i18n="nav.settings" onclick="switchTab('settings')">Settings</button>
-  <button class="shut" data-i18n="nav.kill" onclick="shutdown()">Kill GarlicMgr</button>
-  <span style="font-size:10px;color:#ffeb3b">__VERSION__</span>
-</div>
+  <button class="shut" onclick="shutdown()">Stop PManager</button>
+</header>
 
 <!-- ── Main layout ─────────────────────────────────── -->
-<div class="main" id="mn">
+<div class="main full" id="mn">
   <div class="left" id="drawer">
     <div class="shdr desk-shdr">
-      <span style="margin-right:auto" data-i18n="layout.saves">Saves</span>
+      <span style="margin-right:auto">Saves</span>
       <button class="ptab active" id="ptab5" onclick="setPlatform('ps5')">PS5</button>
       <button class="ptab" id="ptab4" onclick="setPlatform('ps4')">PS4</button>
     </div>
     <div class="bulk-bar" id="bulkBar">
-      <label class="bulk-all"><input type="checkbox" id="bulkSelectAll" onchange="onBulkSelectAll(this.checked)"> <span data-i18n="bulk.all">All</span></label>
-      <span class="bulk-count" id="bulkCount" data-i18n="bulk.zero_titles">0 titles</span>
-      <button class="bulk-btn" data-i18n="bulk.decrypted" onclick="bulkQueue('dec')" id="bulkDec" disabled>Decrypted</button>
-      <button class="bulk-btn" data-i18n="bulk.encrypted" onclick="bulkQueue('enc')" id="bulkEnc" disabled>Encrypted</button>
-      <button class="bulk-btn grn" data-i18n="bulk.cloud" onclick="bulkQueue('cloud')" id="bulkCloud" disabled>Cloud</button>
-      <span style="flex:1"></span>
-      <button class="bulk-btn" style="background:rgba(255,160,0,.25);color:#fa0" onclick="showDumpAllUsbModal()" id="bulkDumpAll">Dump All USB</button>
+      <label class="bulk-all"><input type="checkbox" id="bulkSelectAll" onchange="onBulkSelectAll(this.checked)"> <span>Select all</span></label>
+      <span class="bulk-count" id="bulkCount">Selected: 0</span>
+      <div class="bulk-hint" id="bulkHint"></div>
+      <button class="bulk-btn pri" id="bkAll" onclick="bulkBackup('all')"><span></span><small></small></button>
+      <button class="bulk-btn" id="bkCloud" onclick="bulkBackup('cloud')"><span></span><small></small></button>
+      <button class="bulk-btn" id="bkUsb" onclick="bulkBackup('usb')"><span></span><small></small></button>
+      <button class="bulk-btn" id="bkLocal" onclick="bulkBackup('local')"><span></span><small></small></button>
+      <div class="bulk-acts">
+        <button class="bulk-btn" id="bulkDec" onclick="bulkQueue('dec')"><span></span><small></small></button>
+        <button class="bulk-btn" id="bulkEnc" onclick="bulkQueue('enc')"><span></span><small></small></button>
+      </div>
     </div>
     <div class="drawer-toggle" onclick="toggleDrawer()" id="dtog"></div>
-    <div class="svs" id="svs"><div class="empty" data-i18n="common.loading">Loading...</div></div>
+    <div class="svs" id="svs"><div class="empty">Loading...</div></div>
   </div>
   <div class="right">
     <div class="tb" id="tb"></div>
@@ -618,91 +647,30 @@
   </div>
 </div>
 
+<div class="jobbar" id="jobbar" role="status" aria-live="polite" hidden>
+  <div class="job-head"><span id="jobTitle"></span><span id="jobPct"></span>
+    <button type="button" class="btn" id="jobClose" onclick="$('jobbar').hidden = true" hidden>Close</button></div>
+  <div class="job-msg" id="jobMsg"></div>
+  <div class="job-track" role="progressbar" id="jobTrack" aria-valuemin="0" aria-valuemax="100"><div class="job-fill" id="jobFill"></div></div>
+</div>
+
 <!-- ── Log panel ───────────────────────────────────── -->
 <div class="logw">
-  <div class="shdr" data-i18n="layout.terminal">Terminal</div>
+  <div class="shdr">Terminal</div>
   <div class="log" id="log"></div>
 </div>
 
 <script>
-window.GARLIC_I18N = {};
-"__I18N_DICTIONARIES__";
-
-const DEFAULT_LANG = 'en';
-const LANGUAGE_OPTIONS = [
-  { value: 'en', label: 'English' },
-  { value: 'zh-CN', label: '简体中文' }
-];
-const SUPPORTED_LANGS = LANGUAGE_OPTIONS.map(option => option.value);
-const savedLanguage = localStorage.getItem('garlic_lang');
-let langPreference = savedLanguage && SUPPORTED_LANGS.includes(savedLanguage)
-  ? savedLanguage : 'system';
-if (savedLanguage && langPreference === 'system') localStorage.removeItem('garlic_lang');
-
-function systemLanguage() {
-  const browserLangs = navigator.languages && navigator.languages.length
-    ? navigator.languages : [navigator.language || DEFAULT_LANG];
-  for (const browserLang of browserLangs) {
-    const normalized = String(browserLang).toLowerCase();
-    if (normalized === 'zh' || normalized === 'zh-cn' || normalized.startsWith('zh-hans')) return 'zh-CN';
-    if (normalized === 'en' || normalized.startsWith('en-')) return 'en';
-  }
-  return DEFAULT_LANG;
-}
-
-function resolveLanguage(preference) {
-  if (preference === 'system') return systemLanguage();
-  return SUPPORTED_LANGS.includes(preference) ? preference : DEFAULT_LANG;
-}
-
-let lang = resolveLanguage(langPreference);
-
 function t(key, fallback, vars) {
-  const dict = (window.GARLIC_I18N && window.GARLIC_I18N[lang]) || {};
-  let text = dict[key] || fallback || key;
+  let text = fallback || key;
   if (vars) Object.keys(vars).forEach(name => {
     text = text.split('{' + name + '}').join(String(vars[name]));
   });
   return text;
 }
 
-function applyLanguage() {
-  document.documentElement.lang = lang;
-  document.querySelectorAll('[data-i18n]').forEach(el => {
-    if (!el.dataset.i18nEn) el.dataset.i18nEn = el.textContent;
-    el.textContent = t(el.dataset.i18n, el.dataset.i18nEn);
-  });
-}
-
-function setLanguage(value) {
-  langPreference = value === 'system' ? 'system'
-    : (SUPPORTED_LANGS.includes(value) ? value : 'system');
-  if (langPreference === 'system') localStorage.removeItem('garlic_lang');
-  else localStorage.setItem('garlic_lang', langPreference);
-  lang = resolveLanguage(langPreference);
-  applyLanguage();
-  renderL();
-  renderTB();
-  renderCt();
-}
-
-function languageOptionLabel(value) {
-  if (value === 'system') return t('settings.language_system', 'System / Browser Default');
-  const option = LANGUAGE_OPTIONS.find(item => item.value === value);
-  return option ? option.label : value;
-}
-
-function languageOptionsHtml() {
-  const system = '<option value="system"' + (langPreference === 'system' ? ' selected' : '')
-    + '>' + languageOptionLabel('system') + '</option>';
-  return system + LANGUAGE_OPTIONS.map(option =>
-    '<option value="' + esc(option.value) + '"' + (langPreference === option.value ? ' selected' : '')
-    + '>' + esc(option.label) + '</option>'
-  ).join('');
-}
-
 /* ── State ─────────────────────────────────────────── */
-let S = [], si = -1, tab = 'browse';
+let S = [], si = -1, tab = 'home';
 let mt = false, bsy = false;
 let activeSaveTransfer = null;
 let cf = [], ex = new Set();
@@ -719,11 +687,68 @@ function esc(s) {
           .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+const logLines = []; /* everything logged since the page was opened */
+let consoleLog = '';
+
 function log(m, c) {
   const d = $('log'), t = new Date().toLocaleTimeString();
+  logLines.push(t + '  ' + (c === 'err' ? 'ERROR ' : c === 'warn' ? 'WARNING ' : '') + m);
   d.innerHTML += '<div class="ll' + (c ? ' ' + c : '') + '">'
     + '<span class="t">' + t + '</span>' + esc(m) + '</div>';
   d.scrollTop = d.scrollHeight;
+  if (tab === 'logs') showLogText();
+}
+
+/* ── Logs page ─────────────────────────────────────── */
+function allLogsText() {
+  return '== This browser ==\n' + (logLines.join('\n') || '(empty)')
+    + '\n\n== PManager on the PS5 ==\n' + (consoleLog.trim() || '(empty)') + '\n';
+}
+
+function showLogText() {
+  const box = $('allLogs');
+  if (box) box.textContent = allLogsText();
+}
+
+async function loadConsoleLog() {
+  try {
+    const r = await fetch('/api/log');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    consoleLog = await r.text();
+  } catch (e) {
+    consoleLog = 'Could not read the PS5 log: ' + e.message;
+  }
+  showLogText();
+}
+
+/* The clipboard API needs https, and this page is plain http. */
+function copyLogs() {
+  const area = document.createElement('textarea');
+  area.value = allLogsText();
+  area.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+  document.body.appendChild(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) {}
+  area.remove();
+  $('logStatus').textContent = ok ? 'Copied to the clipboard.' : 'This browser did not allow copying. Use Download instead.';
+}
+
+function downloadLogs() {
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  dl(new Blob([allLogsText()], { type: 'text/plain' }), 'pmanager-log-' + stamp + '.txt');
+}
+
+function renderLogs() {
+  const c = $('ct');
+  c.className = 'ct';
+  c.innerHTML = '<div class="logs-page"><div class="cat-actions">'
+    + '<button type="button" class="btn grn" onclick="copyLogs()">Copy to clipboard</button>'
+    + '<button type="button" class="btn" onclick="downloadLogs()">Download .txt</button>'
+    + '<button type="button" class="btn" onclick="loadConsoleLog()">Refresh</button></div>'
+    + '<p class="help" id="logStatus" role="status"></p><pre id="allLogs"></pre></div>';
+  showLogText();
+  loadConsoleLog();
 }
 
 function fmtB(b) {
@@ -956,12 +981,6 @@ document.addEventListener('click', e => {
     closeOpts();
 });
 
-/* ── Hamburger menu ────────────────────────────────── */
-function toggleMenu() {
-  const m = $('mobmenu');
-  m.classList.toggle('open');
-}
-
 /* ── Drawer toggle (mobile save list) ─────────────── */
 let drawerOpen = false;
 function toggleDrawer() {
@@ -970,7 +989,7 @@ function toggleDrawer() {
 }
 function updateDrawer() {
   const d = $('drawer');
-  const cnt = S.filter(s => s.type === platform).length;
+  const cnt = S.filter(s => s.type === platform && !s.usb).length;
   if (drawerOpen) {
     d.classList.remove('collapsed');
     $('dtog').innerHTML = '\u25BE ' + t('layout.saves', 'Saves')
@@ -993,7 +1012,6 @@ async function loadUsers() {
     users = d.users || [];
     if (users.length > 0) {
       curUid = users[0].id;
-      $('curuser').removeAttribute('data-i18n');
       $('curuser').textContent = users[0].name;
     }
     if (users.length <= 1) $('usersel').querySelector('.arrow').style.display = 'none';
@@ -1011,10 +1029,8 @@ function toggleUserDD() {
 
 function selectUser(uid) {
   if (activeSaveTransfer) return;
-  if (onlineImporting) return;
   curUid = uid;
   const u = users.find(x => x.id === uid);
-  $('curuser').removeAttribute('data-i18n');
   $('curuser').textContent = u ? u.name : uid;
   $('userdd').classList.remove('open');
   si = -1; mt = null; cf = [];
@@ -1027,18 +1043,149 @@ document.addEventListener('click', e => {
 
 /* ── Tab switching ─────────────────────────────────── */
 function switchTab(t) {
-  if (onlineImporting || activeSaveTransfer) return;
+  if (activeSaveTransfer) return;
   if (encryptResignDialog) closeEncryptResignDialog();
   tab = t;
-  document.querySelectorAll('nav .tab, .mob-menu .tab').forEach(b => {
+  document.querySelectorAll('nav .tab').forEach(b => {
     b.className = 'tab' + (b.dataset.tab === t ? ' active' : '');
   });
   $('mn').className = t === 'browse' ? 'main' : 'main full';
-  /* Close mobile menu */
-  $('mobmenu').classList.remove('open');
+  $('pageTitle').textContent = document.querySelector('nav .tab[data-tab="' + t + '"] span').textContent;
   if (t === 'browse') load();
   renderTB();
   renderCt();
+}
+
+/* ── Home ──────────────────────────────────────────── */
+const HOME_CARDS = [
+  { id: 'backup', title: 'Back up games', hint: 'Cloud, USB and PS5 folder', action: 'Back up all', run: "bulkBackup('all')" },
+  { id: 'saves', title: 'Saves', hint: 'Browse, download and manage saves', action: 'Open saves', run: "switchTab('browse')" },
+  { id: 'settings', title: 'PManager settings', hint: 'Backup destinations and automatic backup', action: 'Open settings', run: "switchTab('settings')" }
+];
+let homeConfig = { hidden: [], links: [], ports: {} };
+let homeEditing = false;
+let homePayloads = null; /* null until Payload Manager has answered */
+
+function validPort(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0;
+}
+
+function portUrl(port) {
+  return 'http://' + location.hostname + ':' + port + '/';
+}
+
+async function loadHome() {
+  try {
+    const d = await (await fetch('/api/home')).json();
+    homeConfig = {
+      hidden: Array.isArray(d.hidden) ? d.hidden : [],
+      links: Array.isArray(d.links) ? d.links : [],
+      ports: d.ports && typeof d.ports === 'object' ? d.ports : {}
+    };
+  } catch (e) {}
+  if (tab === 'home') renderHome();
+  loadHomePayloads();
+}
+
+async function saveHome() {
+  try {
+    const r = await fetch('/api/home', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(homeConfig)
+    });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+  } catch (e) {
+    log('Could not save the Home page: ' + e.message, 'err');
+  }
+}
+
+async function loadHomePayloads() {
+  try {
+    const d = await (await fetch('/api/pldmgr/payloads')).json();
+    if (!Array.isArray(d.items)) throw new Error('unavailable');
+    const file = path => String(path).split('/').pop();
+    homePayloads = d.items.map(p => ({ key: p.id || p.filename, name: p.name || p.filename, detail: p.version || p.filename }))
+      .concat((d.usb || []).map(path => ({ key: file(path), name: file(path), detail: 'On USB' })));
+  } catch (e) {
+    homePayloads = false;
+  }
+  if (tab === 'home') renderHome();
+}
+
+function homeCard(title, hint, body) {
+  return '<section class="widget"><h2>' + esc(title) + '</h2><p>' + esc(hint) + '</p>' + body + '</section>';
+}
+
+function openLink(port, label) {
+  return '<a class="dlnk" href="' + esc(portUrl(port)) + '">' + esc(label) + '</a>';
+}
+
+function homeWidgetsHtml() {
+  let h = HOME_CARDS.filter(c => homeEditing || !homeConfig.hidden.includes(c.id)).map(c => homeCard(c.title, c.hint,
+    homeEditing
+      ? '<button type="button" class="btn" data-toggle="' + c.id + '">' + (homeConfig.hidden.includes(c.id) ? 'Show on Home' : 'Hide from Home') + '</button>'
+      : '<button type="button" class="btn grn" onclick="' + c.run + '">' + c.action + '</button>')).join('');
+  h += homeConfig.links.map((l, i) => {
+    const port = validPort(l.port);
+    return homeCard(l.name, 'Port ' + port, homeEditing
+      ? '<button type="button" class="btn red" data-remove="' + i + '">Remove</button>'
+      : openLink(port, 'Open'));
+  }).join('');
+  return h;
+}
+
+function homePayloadsHtml() {
+  if (homePayloads === null) return '<p class="help">Asking Payload Manager...</p>';
+  if (!homePayloads) return '<p class="help">Payload Manager did not answer on port 8084. Start it on the PS5, then press Refresh.</p>';
+  if (!homePayloads.length) return '<p class="help">Payload Manager has no payloads yet.</p>';
+  return homePayloads.map((p, i) => {
+    const port = validPort(homeConfig.ports[p.key]);
+    return '<div class="payload-row"><div class="payload-name"><strong>' + esc(p.name) + '</strong><small>' + esc(p.detail) + '</small></div>'
+      + '<input type="number" min="1" max="65535" placeholder="Port" aria-label="Port for ' + esc(p.name) + '" data-port="' + i + '" value="' + (port || '') + '">'
+      + (port ? openLink(port, 'Open') : '<button type="button" class="btn" disabled>Open</button>') + '</div>';
+  }).join('');
+}
+
+function renderHome() {
+  const c = $('ct');
+  c.className = 'ct';
+  c.innerHTML = '<div class="home">'
+    + '<div class="home-head"><h3>Widgets</h3><button type="button" class="btn" id="homeEdit">' + (homeEditing ? 'Done' : 'Edit') + '</button></div>'
+    + '<div class="widgets">' + homeWidgetsHtml() + '</div>'
+    + (homeEditing
+      ? '<form class="link-form" id="linkForm"><input type="text" id="linkName" placeholder="Name, e.g. Web file manager" aria-label="Name" maxlength="40" required>'
+        + '<input type="number" id="linkPort" placeholder="Port" aria-label="Port" min="1" max="65535" required>'
+        + '<button type="submit" class="btn grn">Add shortcut</button></form>'
+      : '')
+    + '<div class="home-head"><h3>Payloads</h3><button type="button" class="btn" id="payloadRefresh">Refresh</button></div>'
+    + '<p class="help">From Payload Manager. Nothing is loaded from here: type the port of a payload\'s web page to open it.</p>'
+    + '<div class="payloads">' + homePayloadsHtml() + '</div></div>';
+
+  $('homeEdit').onclick = () => { homeEditing = !homeEditing; renderHome(); };
+  $('payloadRefresh').onclick = () => { homePayloads = null; renderHome(); loadHomePayloads(); };
+  c.querySelectorAll('[data-toggle]').forEach(b => { b.onclick = () => {
+    const id = b.dataset.toggle;
+    homeConfig.hidden = homeConfig.hidden.includes(id) ? homeConfig.hidden.filter(x => x !== id) : homeConfig.hidden.concat(id);
+    saveHome(); renderHome();
+  }; });
+  c.querySelectorAll('[data-remove]').forEach(b => { b.onclick = () => {
+    homeConfig.links.splice(Number(b.dataset.remove), 1);
+    saveHome(); renderHome();
+  }; });
+  c.querySelectorAll('[data-port]').forEach(input => { input.onchange = () => {
+    const key = homePayloads[Number(input.dataset.port)].key;
+    const port = validPort(input.value);
+    if (port) homeConfig.ports[key] = port; else delete homeConfig.ports[key];
+    saveHome(); renderHome();
+  }; });
+  if ($('linkForm')) $('linkForm').onsubmit = e => {
+    e.preventDefault();
+    const name = $('linkName').value.trim(), port = validPort($('linkPort').value);
+    if (!name || !port) return;
+    homeConfig.links.push({ name, port });
+    saveHome(); renderHome();
+  };
 }
 
 /* ── Load saves list ───────────────────────────────── */
@@ -1051,7 +1198,7 @@ async function load() {
     renderL();
     renderTB();
     updateDrawer();
-    log(t('status.loaded_saves', 'Loaded {count} saves', {count: S.length}), 'ok');
+    log(t('status.loaded_saves', 'Loaded {count} saves', {count: S.filter(s => !s.usb).length}), 'ok');
   } catch (e) {
     log(t('status.failed', 'Failed: {error}', {error: e.message}), 'err');
     S = [];
@@ -1061,7 +1208,6 @@ async function load() {
 
 /* ── Render save list (left panel) ─────────────────── */
 let exG = new Set(); /* expanded groups */
-let usbDrawerOpen = false;
 let platform = 'ps5';
 
 function setPlatform(p) {
@@ -1090,6 +1236,13 @@ function visibleBulkTitles() {
   return [...ids].sort();
 }
 
+/* The ticked games, or every listed game when none is ticked. */
+function actionTitles() {
+  const all = visibleBulkTitles();
+  const ticked = all.filter(t => bulkSel.has(t));
+  return ticked.length ? ticked : all;
+}
+
 function toggleBulkTitle(titleId) {
   if (bulkSel.has(titleId)) bulkSel.delete(titleId);
   else bulkSel.add(titleId);
@@ -1109,19 +1262,34 @@ function updateBulkBar() {
   const vis = visibleBulkTitles();
   const n = vis.filter(t => bulkSel.has(t)).length;
   const cnt = $('bulkCount');
-  if (cnt) cnt.textContent = t('bulk.titles', '{count} titles', {count: n});
+  if (cnt) cnt.textContent = t('bulk.titles', 'Selected: {count}', {count: n});
   const all = $('bulkSelectAll');
   if (all) {
     all.checked = vis.length > 0 && n === vis.length;
     all.indeterminate = n > 0 && n < vis.length;
   }
-  const dis = bsy || bulkRunning || n === 0;
-  ['bulkDec', 'bulkEnc', 'bulkCloud'].forEach(id => {
+  $('bulkBar').classList.toggle('has-sel', n > 0);
+  const off = bsy || bulkRunning || vis.length === 0;
+  const games = n === 1 ? '1 game' : n + ' games';
+  const label = (id, title, hint, disabled) => {
     const b = $(id);
-    if (b) b.disabled = dis;
-  });
-  const da = $('bulkDumpAll');
-  if (da) da.disabled = bsy || bulkRunning || vis.length === 0;
+    b.querySelector('span').textContent = title;
+    b.querySelector('small').textContent = hint;
+    b.disabled = disabled;
+  };
+  $('bulkHint').textContent = n ? 'Acting on the ' + games + ' you ticked.' : 'Acting on all games. Tick games to narrow this down.';
+  const scope = n ? games : 'All games';
+  label('bkAll', n ? 'Back up ' + games : 'Back up all', 'Cloud, then USB, then PS5 folder', off);
+  label('bkCloud', 'Start cloud backup', scope + ' · FTP / Drive', off);
+  label('bkUsb', 'Start USB backup', scope + ' · ZIP', off);
+  label('bkLocal', 'Back up locally', scope + ' · ZIP on PS5', off);
+  label('bulkDec', 'Download decrypted', games + ' · to this device', off || !n);
+  label('bulkEnc', 'Download encrypted', games + ' · to this device', off || !n);
+}
+
+function thumbHtml(name) {
+  const letter = String(name || '?').trim().charAt(0).toUpperCase() || '?';
+  return '<span class="thumb" aria-hidden="true">' + esc(letter) + '</span>';
 }
 
 function renderGroup(g, h) {
@@ -1129,15 +1297,15 @@ function renderGroup(g, h) {
   const badge = '<span class="badge badge-' + gtype + '">' + gtype.toUpperCase() + '</span>';
   const anyUsb = g.items.every(i => S[i].usb);
   const gkey = (anyUsb ? 'usb:' : '') + g.title_id;
-  const tdots = '<span class="title-dots" onclick="event.stopPropagation();showTitleMenu(event,\'' + esc(g.title_id).replace(/'/g, "\\'") + '\',' + anyUsb + ')">\u22EE</span>';
+  const tdots = '<button type="button" class="title-dots" aria-label="' + esc(t('common.options', 'Options')) + '" onclick="event.stopPropagation();showTitleMenu(event,\'' + esc(g.title_id).replace(/'/g, "\\'") + '\',' + anyUsb + ')">\u22EE</button>';
   function saveDots(idx) {
-    return '<span class="title-dots" onclick="event.stopPropagation();showSaveMenu(event,' + idx + ')">\u22EE</span>';
+    return '<button type="button" class="title-dots" aria-label="' + esc(t('common.options', 'Options')) + '" onclick="event.stopPropagation();showSaveMenu(event,' + idx + ')">\u22EE</button>';
   }
   if (g.items.length === 1) {
     const i = g.items[0], s = S[i];
     const bu = s.backup ? '<span class="badge badge-bu">' + t('badge.backup', 'BACKUP') + '</span>' : '';
     h += '<div class="sv' + (i === si ? ' sel' : '') + '" onclick="sel(' + i + ')">';
-    h += '<div class="sv-row">' + bulkTitleCheckbox(g.title_id, anyUsb);
+    h += '<div class="sv-row">' + bulkTitleCheckbox(g.title_id, anyUsb) + thumbHtml(g.name);
     h += '<div class="sv-body"><div class="tid">' + bu + badge + esc(g.name) + tdots + '</div>';
     h += '<div class="sn">' + esc(s.save_name) + '</div></div></div></div>';
   } else {
@@ -1145,7 +1313,7 @@ function renderGroup(g, h) {
     const anySel = g.items.includes(si);
     const gesc = esc(gkey).replace(/'/g, "\\'");
     h += '<div class="sv' + (anySel ? ' sel' : '') + '" onclick="togG(\'' + gesc + '\',event)" style="cursor:pointer">';
-    h += '<div class="sv-row">' + bulkTitleCheckbox(g.title_id, anyUsb);
+    h += '<div class="sv-row">' + bulkTitleCheckbox(g.title_id, anyUsb) + thumbHtml(g.name);
     h += '<div class="sv-body"><div class="tid">' + badge + (open ? '\u25BE ' : '\u25B8 ') + esc(g.name) + tdots + '</div>';
     h += '<div class="sn">' + esc(t('saves.count', '{count} saves', {count: g.items.length})) + '</div></div></div></div>';
     if (open) {
@@ -1164,42 +1332,24 @@ function renderGroup(g, h) {
 
 function renderL() {
   const ptype = platform === 'ps4' ? 'ps4' : 'ps5';
-  const filtered = S.map((s, i) => ({s, i})).filter(x => x.s.type === ptype && (x.s.usb || x.s.uid === curUid));
+  const filtered = S.map((s, i) => ({s, i})).filter(x => x.s.type === ptype && !x.s.usb && x.s.uid === curUid);
   if (!filtered.length) {
     $('svs').innerHTML = '<div class="empty">' + esc(t('saves.none', 'No {platform} saves found', {platform: ptype.toUpperCase()})) + '</div>';
+    updateBulkBar();
     return;
   }
-  /* Group saves by title_id, split system vs USB */
-  const sysGroups = [], usbGroups = [];
-  const sysMap = {}, usbMap = {};
+  /* Group saves by title_id */
+  const groups = [], map = {};
   filtered.forEach(({s, i}) => {
-    if (s.usb) {
-      if (!usbMap[s.title_id]) {
-        usbMap[s.title_id] = { title_id: s.title_id, name: s.title_name || s.title_id, items: [] };
-        usbGroups.push(usbMap[s.title_id]);
-      }
-      usbMap[s.title_id].items.push(i);
-    } else {
-      if (!sysMap[s.title_id]) {
-        sysMap[s.title_id] = { title_id: s.title_id, name: s.title_name || s.title_id, items: [] };
-        sysGroups.push(sysMap[s.title_id]);
-      }
-      sysMap[s.title_id].items.push(i);
+    if (!map[s.title_id]) {
+      map[s.title_id] = { title_id: s.title_id, name: s.title_name || s.title_id, items: [] };
+      groups.push(map[s.title_id]);
     }
+    map[s.title_id].items.push(i);
   });
 
   let h = '';
-  sysGroups.forEach(g => { h = renderGroup(g, h); });
-
-  if (usbGroups.length > 0) {
-    h += '<div class="sv" onclick="event.stopPropagation();usbDrawerOpen=!usbDrawerOpen;renderL()" style="cursor:pointer;border-top:1px solid var(--bd);margin-top:4px">';
-    h += '<div class="tid" style="color:#8b5cf6;font-weight:700">'
-      + (usbDrawerOpen ? '\u25BE' : '\u25B8') + ' USB ' + esc(t('layout.saves', 'Saves'))
-      + '<span class="badge badge-usb" style="float:none;margin-left:8px">' + usbGroups.length + '</span></div></div>';
-    if (usbDrawerOpen) {
-      usbGroups.forEach(g => { h = renderGroup(g, h); });
-    }
-  }
+  groups.forEach(g => { h = renderGroup(g, h); });
 
   $('svs').innerHTML = h;
   updateBulkBar();
@@ -1216,13 +1366,20 @@ function renderCt() {
   if (activeSaveTransfer) return;
   const c = $('ct');
 
-  if (tab === 'decrypt') {
+  document.querySelector('.logw').hidden = tab === 'logs';
+  if (tab === 'logs') {
+    renderLogs();
+
+  } else if (tab === 'home') {
+    renderHome();
+
+  } else if (tab === 'decrypt') {
     c.className = 'ct ctr';
     c.innerHTML =
       '<div class="drop" id="dz">'
       + '<div class="dlbl">' + t('drop.decrypt', 'Drag & drop encrypted save file') + '</div>'
       + '<div style="font-size:11px;color:var(--dm);margin:6px 0">' + t('drop.ps4_pair', 'PS4: drop save image + .bin key together') + '</div>'
-      + '<button class="bbtn">' + t('drop.browse_files', 'Browse Files') + '</button></div>';
+      + '<button class="bbtn pri">' + t('drop.browse_files', 'Browse Files') + '</button></div>';
     setupDZ('dz', decDrop);
 
   } else if (tab === 'encrypt') {
@@ -1241,7 +1398,7 @@ function renderCt() {
       + '<button class="bbtn zipbtn">Browse ZIP</button></div>'
       + '<div style="margin-top:16px" id="encryptSelection">'
       + (encryptPendingSelection ? '<div class="dlbl">' + esc(encryptSelectionLabel(encryptPendingSelection)) + '</div>' : '<div class="dlbl">No save folder or ZIP selected</div>')
-      + '<button class="bbtn" style="margin:8px" onclick="startEncryptSelection()" ' + (encryptPendingSelection ? '' : 'disabled') + '>Encrypt</button>'
+      + '<button class="bbtn pri" style="margin:8px" onclick="startEncryptSelection()" ' + (encryptPendingSelection ? '' : 'disabled') + '>Encrypt</button>'
       + (encryptPendingSelection ? '<button class="bbtn" onclick="clearEncryptSelection()">Clear selection</button>' : '') + '</div>';
     setupFolderDZ('dz', encDrop);
 
@@ -1261,7 +1418,7 @@ function renderCt() {
       + '<div class="drop" id="dz">'
       + '<div class="dlbl">' + t('drop.resign', 'Drag & drop encrypted save to resign') + '</div>'
       + '<div style="font-size:11px;color:var(--dm);margin:6px 0">' + t('drop.ps4_pair', 'PS4: drop save image + .bin key together') + '</div>'
-      + '<button class="bbtn">' + t('drop.browse_files', 'Browse Files') + '</button></div>';
+      + '<button class="bbtn pri">' + t('drop.browse_files', 'Browse Files') + '</button></div>';
     setupDZ('dz', resignDrop);
 
   } else if (tab === 'import') {
@@ -1275,9 +1432,6 @@ function renderCt() {
       + '<button class="bbtn" onclick="browseFolder()" style="margin-right:8px">' + t('drop.browse_folder', 'Browse Folder') + '</button>'
       + '<button class="bbtn" onclick="browseEncFile()">' + t('drop.browse_files', 'Browse File') + '</button></div>';
     setupImportDZ('dz');
-
-  } else if (tab === 'online') {
-    renderOnline();
 
   } else if (tab === 'settings') {
     renderSettings();
@@ -1295,27 +1449,68 @@ function renderCt() {
 }
 
 function settingsInput(id, label, value, type, extra) {
-  return '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + label + '</label>'
-    + '<input id="' + id + '" type="' + (type || 'text') + '" value="' + esc(value || '') + '" ' + (extra || '')
-    + ' style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px;font-family:monospace;font-size:12px">';
+  return '<label class="field" for="' + id + '">' + label + '</label>'
+    + '<input id="' + id + '" type="' + (type || 'text') + '" value="' + esc(value || '') + '" ' + (extra || '') + '>';
 }
 
 function settingsTextarea(id, label, value, rows) {
-  return '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + label + '</label>'
-    + '<textarea id="' + id + '" rows="' + (rows || 6) + '" '
-    + 'style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px;font-family:monospace;font-size:12px;resize:vertical">'
-    + esc(value || '') + '</textarea>';
+  return '<label class="field" for="' + id + '">' + label + '</label>'
+    + '<textarea id="' + id + '" rows="' + (rows || 6) + '">' + esc(value || '') + '</textarea>';
 }
 
-function languageSettingsHtml() {
-  return '<div style="padding:18px;max-width:760px;width:100%">'
-    + '<div style="font-size:18px;font-weight:800;color:var(--tx);margin-bottom:12px">' + t('settings.title', 'Settings') + '</div>'
-    + '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:16px">'
-    + '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + t('settings.language', 'Interface Language') + '</label>'
-    + '<select id="setLanguage" onchange="setLanguage(this.value)" style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px">'
-    + languageOptionsHtml() + '</select>'
-    + '<div style="font-size:10px;color:var(--dm);margin-top:4px">' + t('settings.language_help', 'The language preference is saved only in this browser.') + '</div>'
-    + '</div>'
+const openSettingsCats = new Set(['ftp']);
+
+function settingsCategory(id, title, hint, body) {
+  return '<details class="cat" data-cat="' + id + '"' + (openSettingsCats.has(id) ? ' open' : '')
+    + ' ontoggle="this.open ? openSettingsCats.add(this.dataset.cat) : openSettingsCats.delete(this.dataset.cat)">'
+    + '<summary>' + title + '<small>' + hint + '</small></summary><div class="cat-body">' + body + '</div></details>';
+}
+
+const MAX_FTP_SERVERS = 5;
+
+function ftpServerHtml(f) {
+  const field = (cls, label, value, type) => '<label class="field">' + label
+    + '<input class="' + cls + '" type="' + (type || 'text') + '" value="' + esc(value || '') + '"></label>';
+  /* A configured server starts collapsed to its host; a new one starts open. */
+  return '<details class="ftp-server"' + (f.host ? '' : ' open') + '>'
+    + '<summary>' + esc(f.host || 'New server') + '</summary>'
+    + field('f-host', 'Host', f.host) + field('f-port', 'Port', String(f.port || 21), 'number')
+    + field('f-user', 'User', f.user) + field('f-pass', 'Password', f.pass, 'password')
+    + field('f-path', 'Remote path', f.remote_path || '/')
+    + '<button type="button" class="btn red" onclick="removeFtpServer(this)">Remove server</button></details>';
+}
+
+function addFtpServer() {
+  const list = $('ftpList');
+  if (list.children.length >= MAX_FTP_SERVERS) {
+    log('Up to ' + MAX_FTP_SERVERS + ' FTP servers are supported', 'warn');
+    return;
+  }
+  list.insertAdjacentHTML('beforeend', ftpServerHtml({}));
+}
+
+function removeFtpServer(button) {
+  button.closest('.ftp-server').remove();
+  if (!$('ftpList').children.length) addFtpServer();
+}
+
+/* Only servers with a host are saved. */
+function readFtpServers() {
+  return Array.from(document.querySelectorAll('.ftp-server')).map(box => ({
+    host: box.querySelector('.f-host').value.trim(),
+    port: parseInt(box.querySelector('.f-port').value || '21', 10),
+    user: box.querySelector('.f-user').value.trim(),
+    pass: box.querySelector('.f-pass').value,
+    remote_path: box.querySelector('.f-path').value.trim() || '/'
+  })).filter(f => f.host);
+}
+
+function hasFtpServer(cfg) {
+  return (cfg.ftp_servers || [cfg.ftp || {}]).some(f => f && f.host);
+}
+
+function settingsShellHtml() {
+  return '<div style="padding:18px;max-width:760px;width:100%;margin:0 auto">'
     + '<div id="cloudSettings"><div class="empty">' + t('settings.loading', 'Loading settings...') + '</div></div>'
     + '</div>';
 }
@@ -1323,7 +1518,7 @@ function languageSettingsHtml() {
 async function renderSettings() {
   const c = $('ct');
   c.className = 'ct';
-  c.innerHTML = languageSettingsHtml();
+  c.innerHTML = settingsShellHtml();
   try {
     const r = await fetch('/api/settings/cloud');
     const d = await r.json();
@@ -1343,93 +1538,59 @@ async function renderSettings() {
     const saForTextarea = storedSa || ((gd.service_account && gd.service_account.private_key && gd.service_account.private_key !== '********') ? JSON.stringify(gd.service_account, null, 2) : '');
     const cloudSettings = $('cloudSettings');
     if (!cloudSettings) return;
+    const servers = cfg.ftp_servers && cfg.ftp_servers.length ? cfg.ftp_servers : [ftp];
+    const check = (id, label, on) => '<label class="check"><input id="' + id + '" type="checkbox"' + (on ? ' checked' : '') + '> ' + label + '</label>';
+    const help = text => '<p class="help">' + text + '</p>';
     cloudSettings.innerHTML =
-      '<div style="font-size:12px;color:var(--dm);margin-bottom:16px">' + t('settings.description', 'Cloud backup settings are saved to /data/garlic/cloud.json. Password/private-key fields show ******** when already stored.') + '</div>'
-      + '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:16px">'
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-bottom:12px">'
-      + '<input id="setEnabled" type="checkbox" ' + (cfg.enabled ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.enable_cloud', 'Enable Cloud Backup') + '</label>'
-      + '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + t('settings.provider', 'Provider') + '</label>'
-      + '<select id="setProvider" onchange="updateSettingsVisibility()" style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px">'
-      + '<option value="ftp"' + ((cfg.provider || 'ftp') === 'ftp' ? ' selected' : '') + '>FTP</option>'
-      + '<option value="google_drive"' + (cfg.provider === 'google_drive' ? ' selected' : '') + '>Google Drive</option>'
-      + '</select>'
-      + settingsInput('setWatch', t('settings.watch_titles', 'Watch Titles (comma separated, blank = all)'), (cfg.watch_titles || []).join(', '))
-      + '<div id="ftpSettings" style="margin-top:14px">'
-      + '<div style="font-size:13px;font-weight:700;color:var(--tx);margin-bottom:8px">FTP</div>'
-      + settingsInput('setFtpHost', t('settings.host', 'Host'), ftp.host || '')
-      + settingsInput('setFtpPort', t('settings.port', 'Port'), String(ftp.port || 21), 'number')
-      + settingsInput('setFtpUser', t('settings.user', 'User'), ftp.user || '')
-      + settingsInput('setFtpPass', t('settings.password', 'Password'), ftp.pass || '', 'password')
-      + settingsInput('setFtpPath', t('settings.remote_path', 'Remote Path'), ftp.remote_path || '/')
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setFtpTls" type="checkbox" ' + (ftp.use_tls ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.use_tls', 'Use TLS (currently rejected by backend)') + '</label>'
-      + '</div>'
-      + '<div style="margin-top:14px">'
-      + '<div style="font-size:13px;font-weight:700;color:var(--tx);margin-bottom:8px">' + t('settings.auto_backup', 'Auto Backup') + '</div>'
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setAutoEnabled" type="checkbox" ' + (auto.enabled || auto.auto_enabled ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.enable_auto', 'Enable automatic backup after watched game closes') + '</label>'
-      + settingsInput('setAutoPoll', t('settings.poll_seconds', 'Poll Interval Seconds'), String(auto.poll_seconds || 5), 'number')
-      + settingsInput('setAutoSettle', t('settings.settle_seconds', 'Settle Delay Seconds After Close'), String(auto.settle_seconds || 15), 'number')
-      + '<div style="font-size:10px;color:var(--dm);margin:-4px 0 8px">' + t('settings.settle_help', 'Upload runs once after a watched game closes, then waits this many seconds for saves to finish writing.') + '</div>'
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setAutoDecrypted" type="checkbox" ' + (auto.decrypted ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.decrypted_auto', 'Store automatic backups as decrypted files (_dec.zip)') + '</label>'
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setAutoQueueDrive" type="checkbox" ' + (auto.queue_for_browser_drive !== false ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.queue_drive', 'Queue Google Drive backups for browser upload') + '</label>'
-      + '<div id="autoStatus" style="font-size:11px;color:var(--dm);margin-top:8px">' + t('settings.auto_loading', 'Auto status loading...') + '</div>'
-      + '</div>'
-      + '<div style="margin-top:14px">'
-      + '<div style="font-size:13px;font-weight:700;color:var(--tx);margin-bottom:8px">' + t('settings.destinations', 'Backup Destinations') + '</div>'
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setTargetLocal" type="checkbox" ' + (localTarget.enabled ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.local_folder', 'Local PS5 folder') + '</label>'
-      + settingsInput('setTargetLocalPath', t('settings.local_folder', 'Local Folder'), localTarget.path || '/data/garlic/backups')
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setTargetUsb" type="checkbox" ' + (usbTarget.enabled ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.usb_folder', 'USB folder') + '</label>'
-      + settingsInput('setTargetUsbPath', t('settings.usb_folder', 'USB Folder'), usbTarget.path || '/mnt/usb0/garlic-backups')
-      + settingsInput('setTargetKeepLast', t('settings.keep_last', 'Keep last N backups per title (0 = keep all)'), String(targets.keep_last || 0), 'number', 'min="0" max="1000" step="1"')
-      + '<div style="font-size:10px;color:var(--dm);margin:-4px 0 8px">' + t('settings.keep_last_help', 'Applies to Local and USB folders. After a successful backup, older ZIPs of the same title/save are deleted. FTP and Google Drive are not affected.') + '</div>'
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setTargetFtp" type="checkbox" ' + (ftpTarget.enabled || (!targets.ftp && cfg.provider === 'ftp') ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> FTP</label>'
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setTargetDrive" type="checkbox" ' + (driveTarget.enabled || (!targets.google_drive && cfg.provider === 'google_drive') ? 'checked' : '') + ' style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.drive_browser', 'Google Drive browser upload') + '</label>'
-      + '<div style="font-size:11px;color:var(--dm);margin-top:6px">' + t('settings.destinations_help', 'Manual backups stay encrypted/restorable. Automatic backups use the format selected above and write to every enabled destination. Drive uploads are handled by the browser queue.') + '</div>'
-      + '</div>'
-      + '<div id="driveSettings" style="margin-top:14px">'
-      + '<div style="font-size:13px;font-weight:700;color:var(--tx);margin-bottom:8px">Google Drive</div>'
-      + '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + t('settings.mode', 'Mode') + '</label>'
-      + '<select id="setDriveMode" onchange="updateSettingsVisibility()" style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px">'
-      + '<option value="browser"' + ((gd.mode || 'browser') === 'browser' ? ' selected' : '') + '>' + t('settings.browser_assisted', 'Browser Assisted') + '</option>'
-      + '<option value="direct"' + (gd.mode === 'direct' ? ' selected' : '') + '>' + t('settings.direct_ps5', 'Direct PS5 (requires TLS backend)') + '</option>'
-      + '</select>'
-      + settingsInput('setDriveFolder', t('settings.folder_id', 'Folder ID (required)'), gd.folder_id || '')
-      + '<label style="display:block;margin:8px 0 4px;font-size:10px;color:var(--dm);font-weight:700;text-transform:uppercase;letter-spacing:1px">' + t('settings.browser_auth', 'Browser Upload Auth') + '</label>'
-      + '<select id="setDriveAuth" onchange="updateSettingsVisibility()" style="width:100%;background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:8px 10px;border-radius:8px">'
-      + '<option value="oauth_refresh"' + (driveAuth === 'oauth_refresh' ? ' selected' : '') + '>' + t('settings.oauth_personal', 'OAuth2 (Personal My Drive)') + '</option>'
-      + '<option value="service_account"' + (driveAuth === 'service_account' ? ' selected' : '') + '>' + t('settings.service_shared', 'Service Account (Shared Drive only)') + '</option>'
-      + '</select>'
-      + '<div id="driveOAuthRefreshSettings" style="margin-top:8px">'
-      + settingsInput('setDriveClientId', t('settings.oauth_client_id', 'OAuth Client ID'), gd.client_id || '')
-      + settingsInput('setDriveClientSecret', t('settings.oauth_client_secret', 'OAuth Client Secret'), gd.client_secret || '', 'password')
-      + settingsInput('setDriveRefreshToken', t('settings.oauth_refresh_token', 'OAuth Refresh Token'), gd.refresh_token || '', 'password')
-      + settingsInput('setDriveAccessToken', t('settings.oauth_access_token', 'OAuth Access Token'), accessToken, 'password')
-      + '<div style="font-size:11px;color:var(--dm);margin-top:6px">' + t('settings.oauth_help', 'All four values come from your Google OAuth client. Paste Client ID, Client Secret, Refresh Token, and Access Token from OAuth Playground (or your own OAuth flow). Saved to cloud.json on the PS5; secret and tokens show ******** when already stored.') + '</div>'
-      + '<div style="font-size:11px;color:var(--dm);margin-top:4px">' + t('settings.oauth_refresh_help', 'When the access token expires (~1 hour), uploads auto-refresh it using the refresh token. Re-paste a new access token from Playground if refresh fails.') + '</div>'
-      + '<div style="font-size:11px;color:var(--dm);margin-top:4px">' + t('settings.oauth_setup_prefix', 'Setup') + ': <a href="https://developers.google.com/oauthplayground/" target="_blank" rel="noopener" style="color:var(--ac)">Google OAuth Playground</a> → ' + t('settings.oauth_setup_steps', 'gear icon → use your OAuth credentials → Drive API v3 scope → Authorize → Exchange → copy both tokens.') + '</div>'
-      + '</div>'
-      + '<div id="driveSaSettings" style="margin-top:8px">'
-      + settingsTextarea('setDriveServiceAccount', t('settings.service_json', 'Service Account JSON (stored in this browser by default)'), saForTextarea, 8)
-      + '<label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--tx);font-weight:700;margin-top:10px">'
-      + '<input id="setDriveSaveSa" type="checkbox" style="accent-color:var(--ac);width:16px;height:16px"> ' + t('settings.save_service_ps5', 'Also save service account to PS5 config') + '</label>'
-      + '<div style="font-size:11px;color:var(--dm);margin-top:6px">' + t('settings.service_account_help', 'Service accounts can upload only to Shared Drives or Workspace delegated drives. For normal My Drive folders, use OAuth2 above.') + '</div>'
-      + '</div>'
-      + '<div id="directNote" style="font-size:11px;color:#c89b00;margin-top:8px">' + t('settings.direct_note', 'Direct PS5 Google Drive is configured here, but this payload build reports direct_drive_supported=false until a TLS backend is available.') + '</div>'
-      + '</div>'
-      + '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px">'
-      + '<button class="btn grn" onclick="saveCloudSettings()">' + t('settings.save_settings', 'Save Settings') + '</button>'
-      + '<button class="btn" onclick="testCloudSettings()">' + t('settings.test_ftp', 'Test FTP / Status') + '</button>'
-      + '<button class="btn" onclick="testDriveAccess()">' + t('settings.test_drive', 'Test Drive Access') + '</button>'
-      + '<button class="btn" onclick="drainDriveQueue(true)">' + t('settings.upload_pending', 'Upload Pending Drive Backups') + '</button>'
-      + '</div>'
-      + '</div>';
+      settingsCategory('ftp', 'FTP servers', 'Backups go to every server you fill in',
+        '<div id="ftpList">' + servers.map(ftpServerHtml).join('') + '</div>'
+        + '<div class="cat-actions"><button type="button" class="btn" id="addFtp" onclick="addFtpServer()">+ Add FTP server</button>'
+        + '<button type="button" class="btn" onclick="testCloudSettings()">Test saved servers</button></div>')
+      + settingsCategory('drive', 'Google Drive', 'Upload backups through this browser',
+        check('setTargetDrive', 'Send backups to Google Drive', driveTarget.enabled || (!targets.google_drive && cfg.provider === 'google_drive'))
+        + '<label class="field">Mode</label>'
+        + '<select id="setDriveMode" onchange="updateSettingsVisibility()">'
+        + '<option value="browser"' + ((gd.mode || 'browser') === 'browser' ? ' selected' : '') + '>Browser Assisted</option>'
+        + '<option value="direct"' + (gd.mode === 'direct' ? ' selected' : '') + '>Direct PS5 (requires TLS backend)</option>'
+        + '</select>'
+        + settingsInput('setDriveFolder', 'Folder ID (required)', gd.folder_id || '')
+        + '<label class="field">Browser Upload Auth</label>'
+        + '<select id="setDriveAuth" onchange="updateSettingsVisibility()">'
+        + '<option value="oauth_refresh"' + (driveAuth === 'oauth_refresh' ? ' selected' : '') + '>OAuth2 (Personal My Drive)</option>'
+        + '<option value="service_account"' + (driveAuth === 'service_account' ? ' selected' : '') + '>Service Account (Shared Drive only)</option>'
+        + '</select>'
+        + '<div id="driveOAuthRefreshSettings">'
+        + settingsInput('setDriveClientId', 'OAuth Client ID', gd.client_id || '')
+        + settingsInput('setDriveClientSecret', 'OAuth Client Secret', gd.client_secret || '', 'password')
+        + settingsInput('setDriveRefreshToken', 'OAuth Refresh Token', gd.refresh_token || '', 'password')
+        + settingsInput('setDriveAccessToken', 'OAuth Access Token', accessToken, 'password')
+        + help('All four values come from your Google OAuth client. Secrets show ******** when already stored. An expired access token is renewed with the refresh token.')
+        + help('Setup: <a href="https://developers.google.com/oauthplayground/" target="_blank" rel="noopener">Google OAuth Playground</a> → gear icon → use your OAuth credentials → Drive API v3 scope → Authorize → Exchange → copy both tokens.')
+        + '</div>'
+        + '<div id="driveSaSettings">'
+        + settingsTextarea('setDriveServiceAccount', 'Service Account JSON (stored in this browser by default)', saForTextarea, 8)
+        + check('setDriveSaveSa', 'Also save service account to PS5 config', false)
+        + help('Service accounts can upload only to Shared Drives or Workspace delegated drives.')
+        + '</div>'
+        + '<p class="help" id="directNote">Direct PS5 upload is not available in this build.</p>'
+        + '<div class="cat-actions"><button type="button" class="btn" onclick="testDriveAccess()">Test Drive Access</button>'
+        + '<button type="button" class="btn" onclick="drainDriveQueue(true)">Upload Pending Drive Backups</button></div>')
+      + settingsCategory('folders', 'USB and PS5 folders', 'Where ZIP backups are written',
+        check('setTargetUsb', 'Include USB folder in automatic backups', usbTarget.enabled)
+        + settingsInput('setTargetUsbPath', 'USB folder', usbTarget.path || '/mnt/usb0/garlic-backups')
+        + check('setTargetLocal', 'Include PS5 folder in automatic backups', localTarget.enabled)
+        + settingsInput('setTargetLocalPath', 'PS5 folder', localTarget.path || '/data/garlic/backups')
+        + settingsInput('setTargetKeepLast', 'Keep last N backups per game (0 = keep all)', String(targets.keep_last || 0), 'number', 'min="0" max="1000" step="1"')
+        + help('After a successful backup, older ZIPs of the same game and save are deleted from these two folders only.'))
+      + settingsCategory('auto', 'Automatic backup', 'Back up when a game closes',
+        check('setAutoEnabled', 'Enable automatic backup after a game closes', auto.enabled || auto.auto_enabled)
+        + settingsInput('setWatch', 'Only back up these game IDs (comma separated, blank = all)', (cfg.watch_titles || []).join(', '))
+        + settingsInput('setAutoPoll', 'Poll Interval Seconds', String(auto.poll_seconds || 5), 'number')
+        + settingsInput('setAutoSettle', 'Settle Delay Seconds After Close', String(auto.settle_seconds || 15), 'number')
+        + check('setAutoDecrypted', 'Store automatic backups as decrypted files (_dec.zip)', auto.decrypted)
+        + check('setAutoQueueDrive', 'Queue Google Drive backups for browser upload', auto.queue_for_browser_drive !== false)
+        + '<p class="help" id="autoStatus">Auto status loading...</p>')
+      + '<div class="save-bar"><button class="btn grn" onclick="saveCloudSettings()">Save Settings</button></div>';
     updateSettingsVisibility();
     refreshAutoStatus();
     if (window.autoStatusTimer) clearInterval(window.autoStatusTimer);
@@ -1443,14 +1604,11 @@ async function renderSettings() {
 }
 
 function updateSettingsVisibility() {
-  const p = $('setProvider') ? $('setProvider').value : 'ftp';
-  const m = $('setDriveMode') ? $('setDriveMode').value : 'browser';
-  const a = $('setDriveAuth') ? $('setDriveAuth').value : 'service_account';
-  if ($('ftpSettings')) $('ftpSettings').style.display = p === 'ftp' ? 'block' : 'none';
-  if ($('driveSettings')) $('driveSettings').style.display = p === 'google_drive' ? 'block' : 'none';
-  if ($('driveOAuthRefreshSettings')) $('driveOAuthRefreshSettings').style.display = (p === 'google_drive' && a === 'oauth_refresh') ? 'block' : 'none';
-  if ($('driveSaSettings')) $('driveSaSettings').style.display = (p === 'google_drive' && a === 'service_account') ? 'block' : 'none';
-  if ($('directNote')) $('directNote').style.display = (p === 'google_drive' && m === 'direct') ? 'block' : 'none';
+  const mode = $('setDriveMode') ? $('setDriveMode').value : 'browser';
+  const auth = $('setDriveAuth') ? $('setDriveAuth').value : 'service_account';
+  if ($('driveOAuthRefreshSettings')) $('driveOAuthRefreshSettings').style.display = auth === 'oauth_refresh' ? 'block' : 'none';
+  if ($('driveSaSettings')) $('driveSaSettings').style.display = auth === 'service_account' ? 'block' : 'none';
+  if ($('directNote')) $('directNote').style.display = mode === 'direct' ? 'block' : 'none';
 }
 
 function normalizeDriveToken(token) {
@@ -1479,18 +1637,14 @@ async function saveCloudSettings() {
       return;
     }
   }
+  const servers = readFtpServers();
+  const driveOn = $('setTargetDrive').checked;
   const cfg = {
-    enabled: $('setEnabled').checked,
-    provider: $('setProvider').value,
+    enabled: true,
+    provider: !servers.length && driveOn ? 'google_drive' : 'ftp',
     watch_titles: watch,
-    ftp: {
-      host: $('setFtpHost').value.trim(),
-      port: parseInt($('setFtpPort').value || '21', 10),
-      user: $('setFtpUser').value.trim(),
-      pass: $('setFtpPass').value,
-      remote_path: $('setFtpPath').value.trim() || '/',
-      use_tls: $('setFtpTls').checked
-    },
+    ftp: servers[0] || {},
+    ftp_servers: servers,
     backup_targets: {
       local: {
         enabled: $('setTargetLocal').checked,
@@ -1500,7 +1654,7 @@ async function saveCloudSettings() {
         enabled: $('setTargetUsb').checked,
         path: $('setTargetUsbPath').value.trim() || '/mnt/usb0/garlic-backups'
       },
-      ftp: { enabled: $('setTargetFtp').checked },
+      ftp: { enabled: servers.length > 0 },
       google_drive: { enabled: $('setTargetDrive').checked },
       keep_last: Math.min(1000, Math.max(0, parseInt($('setTargetKeepLast').value || '0', 10) || 0))
     },
@@ -1546,14 +1700,10 @@ async function testCloudSettings() {
       log('Cloud config: ' + d.config_error, 'err');
       return;
     }
-    log('Cloud config OK: ' + d.provider + (d.provider === 'google_drive' ? ' / ' + d.drive_mode : ''), 'ok');
-    if (d.provider === 'ftp') {
-      log('Testing FTP to ' + (d.host || '?') + ':' + (d.port || 21) + ' from PS5...');
-      const tr = await fetch('/api/cloud/test_ftp');
-      const td = await tr.json();
-      if (td.ok) log(td.message || 'FTP test OK', 'ok');
-      else log('FTP test failed (' + (td.stage || 'unknown') + '): ' + (td.error || 'unknown error'), 'err');
-    }
+    log('Testing FTP from the PS5...');
+    const td = await (await fetch('/api/cloud/test_ftp')).json();
+    if (td.ok) log(td.message || 'FTP test OK', 'ok');
+    else log('FTP test failed (' + (td.stage || 'unknown') + '): ' + (td.error || 'unknown error'), 'err');
   } catch (e) {
     log('Cloud status failed: ' + e.message, 'err');
   }
@@ -1930,11 +2080,11 @@ function renderTB() {
 
     const isUsb = si >= 0 && S[si] && S[si].usb;
     if (!isUsb) {
-      h += '<button class="btn grn desk-btn" onclick="dlZip()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.download_zip', 'Download Decrypted Zip') + '</button>';
-      h += '<button class="btn desk-btn" onclick="dlBin()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.download_encrypted', 'Download Encrypted') + '</button>';
-      h += '<button class="btn desk-btn" onclick="cloudBackupSave(si)" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.cloud_backup', 'Cloud Backup') + '</button>';
-      h += '<button class="btn desk-btn" onclick="dumpUsb()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.dump_usb', 'Dump to USB') + '</button>';
-      h += '<button class="btn red desk-btn" onclick="um()" ' + (bsy ? 'disabled' : '') + '>' + t('common.unmount', 'Unmount') + '</button>';
+      h += '<button class="btn grn desk-btn" onclick="dlZip()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.download_zip', 'Download decrypted') + '<small>' + t('toolbar.download_zip_hint', 'ZIP to this device') + '</small></button>';
+      h += '<button class="btn desk-btn" onclick="dlBin()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.download_encrypted', 'Download encrypted') + '<small>' + t('toolbar.download_encrypted_hint', 'ZIP to this device') + '</small></button>';
+      h += '<button class="btn desk-btn" onclick="cloudBackupSave(si)" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.cloud_backup', 'Back up') + '<small>' + t('toolbar.cloud_backup_hint', 'To Settings destinations') + '</small></button>';
+      h += '<button class="btn desk-btn" onclick="dumpUsb()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.dump_usb', 'Copy to USB') + '<small>' + t('toolbar.dump_usb_hint', 'Decrypted copy') + '</small></button>';
+      h += '<button class="btn red desk-btn" onclick="um()" ' + (bsy ? 'disabled' : '') + '>' + t('common.unmount', 'Close save') + '<small>' + t('common.unmount_hint', 'Unmounts it') + '</small></button>';
     } else {
       h += '<button class="btn desk-btn" style="background:#8b5cf6" onclick="importUsb()" ' + (bsy ? 'disabled' : '') + '>' + t('toolbar.import_system', 'Import to System') + '</button>';
     }
@@ -1943,12 +2093,12 @@ function renderTB() {
       + '<div class="opts-menu" id="optsmenu">'
       + (isUsb
         ? '<div onclick="closeOpts();importUsb()" style="color:#8b5cf6">' + t('toolbar.import_system', 'Import to System') + '</div>'
-        : '<div onclick="closeOpts();dlZip()">' + t('toolbar.download_zip', 'Download Decrypted Zip') + '</div>'
-          + '<div onclick="closeOpts();dlBin()">' + t('toolbar.download_encrypted', 'Download Encrypted') + '</div>'
-          + '<div onclick="closeOpts();cloudBackupSave(si)">' + t('toolbar.cloud_backup', 'Cloud Backup') + '</div>'
-          + '<div onclick="closeOpts();dumpUsb()">' + t('toolbar.dump_usb', 'Dump to USB') + '</div>'
+        : '<div onclick="closeOpts();dlZip()">' + t('toolbar.download_zip', 'Download decrypted') + '</div>'
+          + '<div onclick="closeOpts();dlBin()">' + t('toolbar.download_encrypted', 'Download encrypted') + '</div>'
+          + '<div onclick="closeOpts();cloudBackupSave(si)">' + t('toolbar.cloud_backup', 'Back up') + '</div>'
+          + '<div onclick="closeOpts();dumpUsb()">' + t('toolbar.dump_usb', 'Copy to USB') + '</div>'
           + '<div onclick="closeOpts();ctxUpload()">' + t('common.upload_file', 'Upload File') + '</div>'
-          + '<div class="ctx-del" onclick="closeOpts();um()">' + t('common.unmount', 'Unmount') + '</div>')
+          + '<div class="ctx-del" onclick="closeOpts();um()">' + t('common.unmount', 'Close save') + '</div>')
       + '</div></div>';
   }
   $('tb').innerHTML = h;
@@ -2709,13 +2859,6 @@ async function resignDropOne(save, batch, aidv, uidv) {
     + '<button class="bbtn" style="margin-top:12px" onclick="switchTab(\'resign\')">' + t('status.resign_another', 'Resign Another') + '</button></div>';
 }
 
-/* Apollo's public indexes and archives are fetched by the browser only. */
-const APOLLO_PS4 = 'https://raw.githubusercontent.com/bucanero/apollo-saves/master/PS4/';
-let onlineGames = null, onlineLoading = false, onlineError = '', onlineQuery = '';
-let onlineWorking = false, onlineImporting = false;
-const onlineSaves = new Map();
-let onlineObserver = null, onlineLoadQueue = [], onlineLoads = 0, onlineGeneration = 0;
-
 function renderImportStage(title, detail, state = 'busy', actions = '') {
   if (state === 'busy') {
     title = 'Importing to PS5...';
@@ -2729,147 +2872,7 @@ function renderImportStage(title, detail, state = 'busy', actions = '') {
     + (actions ? '<div class="import-result-actions">' + actions + '</div>' : '') + '</div>';
 }
 
-function onlineImportBackButton() {
-  return '<button class="bbtn" onclick="switchTab(\'online\')">Back to Online Saves</button>';
-}
-
-function parseOnlineIndex(text, validKey) {
-  return text.replace(/^\uFEFF/, '').split(/\r?\n/).flatMap(line => {
-    const eq = line.indexOf('=');
-    if (eq < 1) return [];
-    const id = line.slice(0, eq).trim(), name = line.slice(eq + 1).trim();
-    return validKey.test(id) && name ? [{id, name}] : [];
-  });
-}
-
-async function fetchOnline(path, binary = false) {
-  const r = await fetch(APOLLO_PS4 + path, {signal: AbortSignal.timeout(120000)});
-  if (!r.ok) throw new Error('Apollo download failed (HTTP ' + r.status + ')');
-  if (binary && Number(r.headers.get('Content-Length')) > 512 * 1024 * 1024)
-    throw new Error('Archive exceeds the 512 MB browser limit');
-  if (!binary) return r.text();
-  const blob = await r.blob();
-  if (blob.size > 512 * 1024 * 1024) throw new Error('Archive exceeds the 512 MB browser limit');
-  return blob;
-}
-
-async function loadOnlineGames() {
-  if (onlineLoading) return;
-  onlineLoading = true; onlineError = '';
-  try {
-    onlineGames = parseOnlineIndex(await fetchOnline('games.txt'), /^CUSA\d{5}$/);
-    if (!onlineGames.length) throw new Error('Apollo returned an empty game list');
-  } catch (e) { onlineError = e.message; }
-  finally {
-    onlineLoading = false;
-    if (tab === 'online' && !onlineImporting) renderOnline();
-  }
-}
-
-function renderOnline() {
-  const c = $('ct');
-  c.className = 'ct';
-  c.innerHTML = '<div class="online-page">'
-    + '<div class="online-heading"><div><h2>Online Saves <span class="online-badge">PS4</span></h2>'
-    + '<p>Community saves from <a href="https://github.com/bucanero/apollo-saves/tree/master/PS4" target="_blank" rel="noopener noreferrer">Apollo Save Database</a>.</p>'
-    + '<p>Import installs to the selected console user. Download as zip saves to this device only.</p></div>'
-    + '<button class="btn" id="online-refresh" ' + (onlineWorking || onlineLoading ? 'disabled' : '') + '>Refresh</button></div>'
-    + '<input class="online-search" id="online-search" type="search" placeholder="Search game name or CUSA…" aria-label="Search online games" value="' + esc(onlineQuery) + '">'
-    + '<div id="online-status" role="status" aria-live="polite"></div><div id="online-list"></div></div>';
-  $('online-refresh').onclick = () => {
-    onlineGeneration++;
-    onlineGames = null; onlineSaves.clear(); onlineLoadQueue = [];
-    loadOnlineGames(); renderOnline();
-  };
-  $('online-search').oninput = e => { onlineQuery = e.target.value; renderOnlineRows(); };
-  renderOnlineRows();
-  if (!onlineGames && !onlineLoading && !onlineError) { loadOnlineGames(); renderOnlineRows(); }
-}
-
-function renderOnlineRows() {
-  if (!$('online-list')) return;
-  if (onlineObserver) onlineObserver.disconnect();
-  onlineLoadQueue = [];
-  if (onlineError || onlineLoading) $('online-status').textContent = onlineError || 'Loading Apollo games…';
-  const games = (onlineGames || []).filter(g => (g.name + ' ' + g.id).toLowerCase().includes(onlineQuery.toLowerCase()));
-  $('online-list').innerHTML = games.map(g => {
-    const state = onlineSaves.get(g.id);
-    return '<article class="online-row" id="online-card-' + g.id + '" data-online-id="' + g.id + '"><header class="online-card-header"><div class="online-icon"><img loading="lazy" src="' + APOLLO_PS4 + g.id + '/icon0.png" alt="" onerror="this.hidden=true"><span>PS4</span></div>'
-      + '<div class="online-game"><strong>' + esc(g.name) + '</strong><span class="online-badge">' + g.id + '</span></div>'
-      + '<span class="online-save-count">' + onlineSaveCount(state) + '</span></header>'
-      + '<div class="online-descriptions">' + onlineSaveList(g.id, state) + '</div></article>';
-  }).join('') || (onlineGames && !onlineLoading ? '<p class="online-empty">No games found.</p>' : '');
-  bindOnlineActions($('online-list'));
-  /* Load visible cards automatically, at most four requests at a time. Update
-   * only the completed card so other game headers and scroll positions stay put. */
-  onlineObserver = new IntersectionObserver(entries => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      onlineObserver.unobserve(entry.target);
-      const id = entry.target.dataset.onlineId;
-      if (!onlineSaves.has(id) && !onlineLoadQueue.includes(id)) onlineLoadQueue.push(id);
-    }
-    pumpOnlineSaves();
-  }, {root: $('ct'), rootMargin: '200px 0px'});
-  $('online-list').querySelectorAll('[data-online-id]').forEach(card => {
-    if (!onlineSaves.has(card.dataset.onlineId)) onlineObserver.observe(card);
-  });
-}
-
-function onlineSaveCount(state) {
-  return state?.saves ? state.saves.length + (state.saves.length === 1 ? ' save' : ' saves') : '';
-}
-
-function onlineSaveList(id, state) {
-  if (!state || state.loading) return '<div class="online-card-message" role="status">Loading saves…</div>';
-  if (state.error) return '<div class="online-card-message"><p class="online-error">' + esc(state.error)
-    + '</p><button class="bbtn" data-game="' + id + '">Retry</button></div>';
-  return state.saves.map((s, i) => '<div class="online-save"><span class="online-save-number">'
-    + String(i + 1).padStart(2, '0') + '</span><p>' + esc(s.name) + '</p><div class="online-actions">'
-    + '<button class="btn grn" data-import="' + id + '" data-save="' + i + '" ' + (onlineWorking || bsy || bulkRunning ? 'disabled' : '') + '>Import</button>'
-    + '<button class="bbtn" data-download="' + id + '" data-save="' + i + '" ' + (onlineWorking ? 'disabled' : '') + '>Download as zip</button>'
-    + '</div></div>').join('');
-}
-
-function bindOnlineActions(root) {
-  root.querySelectorAll('[data-game]').forEach(b => { b.onclick = () => loadOnlineSaves(b.dataset.game); });
-  root.querySelectorAll('[data-import], [data-download]').forEach(b => {
-    b.onclick = () => onlineSaveAction(b.dataset.import || b.dataset.download, Number(b.dataset.save), !!b.dataset.import);
-  });
-}
-
-function updateOnlineCard(id) {
-  if (tab !== 'online' || onlineImporting) return;
-  const card = $('online-card-' + id);
-  if (!card) return;
-  const state = onlineSaves.get(id);
-  card.querySelector('.online-save-count').textContent = onlineSaveCount(state);
-  card.querySelector('.online-descriptions').innerHTML = onlineSaveList(id, state);
-  bindOnlineActions(card);
-}
-
-function pumpOnlineSaves() {
-  while (onlineLoads < 4 && onlineLoadQueue.length && tab === 'online' && !onlineImporting) {
-    const id = onlineLoadQueue.shift();
-    if (onlineSaves.has(id)) continue;
-    onlineLoads++;
-    loadOnlineSaves(id).finally(() => { onlineLoads--; pumpOnlineSaves(); });
-  }
-}
-
-async function loadOnlineSaves(id) {
-  if (onlineSaves.get(id)?.loading) return;
-  const generation = onlineGeneration;
-  onlineSaves.set(id, {loading: true}); updateOnlineCard(id);
-  try {
-    const saves = parseOnlineIndex(await fetchOnline(id + '/saves.txt'), /^[a-zA-Z0-9_-]+\.zip$/i);
-    if (!saves.length) throw new Error('No saves available for this game');
-    if (generation === onlineGeneration) onlineSaves.set(id, {saves});
-  } catch (e) { if (generation === onlineGeneration) onlineSaves.set(id, {error: e.message}); }
-  if (generation === onlineGeneration) updateOnlineCard(id);
-}
-
-function onlineCRC(bytes) {
+function zipCRC(bytes) {
   let crc = 0xffffffff;
   for (const byte of bytes) {
     crc ^= byte;
@@ -2879,10 +2882,10 @@ function onlineCRC(bytes) {
 }
 
 /* Validate the entire ZIP before sending any of its contents to the console.
- * Apollo archives contain decrypted save folders; support stored and deflated ZIPs. */
-async function extractOnlineZip(blob) {
+ * Supports stored and deflated ZIPs. */
+async function extractSaveZip(blob) {
   const bytes = new Uint8Array(await blob.arrayBuffer()), v = new DataView(bytes.buffer);
-  const invalid = () => { throw new Error('Invalid or unsupported Apollo ZIP'); };
+  const invalid = () => { throw new Error('Invalid or unsupported ZIP'); };
   let end = bytes.length - 22;
   for (; end >= Math.max(0, bytes.length - 65557); end--) {
     if (v.getUint32(end, true) === 0x06054b50 && end + 22 + v.getUint16(end + 20, true) === bytes.length) break;
@@ -2917,7 +2920,7 @@ async function extractOnlineZip(blob) {
     if (method === 8) {
       let inflater;
       try { inflater = new DecompressionStream('deflate-raw'); }
-      catch (_) { throw new Error('Import needs a current browser with ZIP decompression support. Download as zip is still available.'); }
+      catch (_) { throw new Error('Import needs a current browser with ZIP decompression support.'); }
       const reader = new Blob([data]).stream().pipeThrough(inflater).getReader(), chunks = [];
       let length = 0;
       for (;;) {
@@ -2929,7 +2932,7 @@ async function extractOnlineZip(blob) {
       }
       data = new Uint8Array(await new Blob(chunks).arrayBuffer());
     }
-    if (data.length !== size || onlineCRC(data) !== crc) invalid();
+    if (data.length !== size || zipCRC(data) !== crc) invalid();
     const file = new File([data], path.split('/').pop());
     file._path = path;
     files.push(file);
@@ -2938,7 +2941,7 @@ async function extractOnlineZip(blob) {
   return files;
 }
 
-function groupOnlineSaves(files) {
+function groupSaveFolders(files) {
   const roots = files.filter(f => /(^|\/)sce_sys\/param\.sfo$/i.test(f._path))
     .map(f => f._path.slice(0, -'sce_sys/param.sfo'.length));
   if (!roots.length) throw new Error('Archive does not contain a decrypted save (sce_sys/param.sfo)');
@@ -2946,66 +2949,9 @@ function groupOnlineSaves(files) {
     throw new Error('Archive contains overlapping save folders');
   const groups = roots.map(root => ({root, files: files.filter(f => f._path.startsWith(root))}));
   return groups.map(({root, files}) => files.map(f => {
-    f._path = 'online-save/' + f._path.slice(root.length);
+    f._path = 'zip-save/' + f._path.slice(root.length);
     return f;
   }));
-}
-
-async function onlineSaveAction(id, index, install) {
-  if (onlineWorking || (install && (bsy || bulkRunning))) return;
-  const save = onlineSaves.get(id)?.saves?.[index];
-  if (!save) return;
-  if (install && !curUid) { log('Select a console user before importing', 'err'); return; }
-  onlineWorking = true; onlineImporting = install;
-  if (install) bsy = true;
-  renderOnline();
-  $('online-refresh').disabled = true;
-  $('online-status').textContent = 'Downloading ' + id + ' / ' + save.id + '…';
-  if (install) renderImportStage('Downloading save', '<strong>' + esc(id) + '</strong><br>' + esc(save.name));
-  let mounted = false;
-  try {
-    const blob = await fetchOnline(id + '/' + encodeURIComponent(save.id), true);
-    if (!install) {
-      dl(blob, id + '_' + save.id);
-      log('Downloaded ' + id + ' / ' + save.id + ' to this device', 'ok');
-      if (tab === 'online') $('online-status').textContent = 'ZIP downloaded to this device.';
-      return;
-    }
-    const groups = groupOnlineSaves(await extractOnlineZip(blob));
-    if (mt) await unmountUploadedSave();
-    mt = false; si = -1; cf = [];
-    for (const files of groups) {
-      mounted = true;
-      const result = await importDropOne(files, 'online-save', true);
-      mounted = false;
-      if (result === false) {
-        renderImportStage('Import cancelled', 'The selected save was not installed.', 'cancelled', onlineImportBackButton());
-        break;
-      }
-    }
-    await load();
-  } catch (e) {
-    log('Online save: ' + e.message, 'err');
-    if (mounted) {
-      try { await unmountUploadedSave(); } catch (cleanup) { log(cleanup.message, 'err'); }
-      mt = false; si = -1; cf = [];
-    }
-    if (tab === 'online') {
-      if (install) renderImportStage('Import failed', esc(e.message), 'error', onlineImportBackButton());
-      else {
-        renderOnline();
-        $('online-status').textContent = e.message;
-      }
-    }
-  } finally {
-    onlineWorking = false; onlineImporting = false;
-    if (install) bsy = false;
-    if ($('online-list')) {
-      renderOnlineRows();
-      $('online-refresh').disabled = onlineLoading;
-    }
-    renderTB();
-  }
 }
 
 /* ── Import drop ───────────────────────────────────── */
@@ -3091,11 +3037,10 @@ async function importDropOne(files, folderName, isPS4 = false) {
 function showImportSuccess(d) {
   renderImportStage(t('status.import_ok', 'Import Successful'),
     '<strong>' + esc(d.main_title || d.title_id) + '</strong><br>'
-    + '<span class="online-badge">' + esc(d.title_id) + '</span> / ' + esc(d.dir_name)
+    + '<span class="title-tag">' + esc(d.title_id) + '</span> / ' + esc(d.dir_name)
     + '<br>' + (d.exists ? t('status.existing_save_updated', 'Existing save updated') : t('status.new_save_added', 'New save added'))
     + (d.warning ? '<br><span style="color:#c89b00">' + esc(d.warning) + '</span>' : '')
-    , 'success', tab === 'online' ? onlineImportBackButton()
-      : '<button class="bbtn" onclick="switchTab(\'import\')">' + t('status.import_another', 'Import Another') + '</button>');
+    , 'success', '<button class="bbtn" onclick="switchTab(\'import\')">' + t('status.import_another', 'Import Another') + '</button>');
 }
 
 /* ── Import DZ setup (accepts both folders and files) ── */
@@ -3153,9 +3098,9 @@ async function prepareImportSaves(files) {
   }
   const saves = encrypted.length ? await collectEncryptedSaves(encrypted) : [];
   for (const archive of archives) {
-    const extracted = await extractOnlineZip(archive);
+    const extracted = await extractSaveZip(archive);
     if (extracted.some(file => /(^|\/)sce_sys\/param\.sfo$/i.test(file._path))) {
-      const groups = groupOnlineSaves(extracted);
+      const groups = groupSaveFolders(extracted);
       for (let i = 0; i < groups.length; i++) {
         saves.push({
           imgFile: {name: archive.name + ' / save ' + (i + 1)},
@@ -3246,7 +3191,7 @@ function showConfirmModal(msg, yesText, noText) {
       '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:24px;max-width:400px;text-align:center">'
       + '<div style="font-size:14px;color:var(--tx);margin-bottom:16px">' + msg + '</div>'
       + '<button class="btn grn" style="margin-right:8px" id="cmYes">' + (yesText || t('common.yes', 'Yes')) + '</button>'
-      + '<button class="btn red" id="cmNo">' + (noText || t('common.cancel', 'Cancel')) + '</button>'
+      + '<button class="btn" id="cmNo">' + (noText || t('common.cancel', 'Cancel')) + '</button>'
       + '</div>';
     document.body.appendChild(m);
     m.querySelector('#cmYes').onclick = () => { m.remove(); resolve(true); };
@@ -3281,7 +3226,7 @@ async function showSfoModal(opts) {
       + '<div id="sfStatus" style="font-size:11px;color:var(--dm);padding:4px 20px;min-height:16px"></div>'
       + '<div style="padding:12px 20px 16px;border-top:1px solid var(--bd);display:flex;gap:8px">'
       + (hasAnyway ? '<button class="btn grn" style="flex:1" id="sfAnyway">' + t('import.anyway', 'Import Anyway') + '</button>' : '')
-      + '<button class="btn red" style="flex:1" id="sfCancel">' + t('common.cancel', 'Cancel') + '</button></div></div>';
+      + '<button class="btn" style="flex:1" id="sfCancel">' + t('common.cancel', 'Cancel') + '</button></div></div>';
     document.body.appendChild(m);
     m.querySelectorAll('.sfo-row').forEach(row => {
       row.onclick = async () => {
@@ -3399,7 +3344,7 @@ function renderF() {
       const fn = esc(f.name).replace(/'/g, "\\'");
       h += '<div class="fi dir" style="padding-left:' + (16 + d * 16) + 'px" onclick="tog(' + i + ')">';
       h += (o ? '\u25BE \u{1F4C1} ' : '\u25B8 \u{1F4C1} ') + esc(nm);
-      if (!isUsb) h += '<span class="dir-dots" onclick="event.stopPropagation();showDirMenu(event,\'' + fn + '\')">\u22EE</span>';
+      if (!isUsb) h += '<button type="button" class="dir-dots" aria-label="' + esc(t('common.options', 'Options')) + '" onclick="event.stopPropagation();showDirMenu(event,\'' + fn + '\')">\u22EE</button>';
       h += '</div>';
     } else {
       const fn = esc(f.name).replace(/'/g, "\\'");
@@ -3410,7 +3355,7 @@ function renderF() {
         h += '<div class="fi"' + clickAttr + ' oncontextmenu="showCtxMenu(event,\'' + fn + '\')">';
       }
       h += '\u{1F4C4} ' + esc(nm)
-        + '<span class="dir-dots" onclick="event.stopPropagation();showCtxMenu(event,\'' + fn + '\')">\u22EE</span>'
+        + '<button type="button" class="dir-dots" aria-label="' + esc(t('common.options', 'Options')) + '" onclick="event.stopPropagation();showCtxMenu(event,\'' + fn + '\')">\u22EE</button>'
         + '<span class="sz">' + fmtB(f.size) + '</span></div>';
     }
   });
@@ -3491,9 +3436,9 @@ function showTitleMenu(e, titleId, isUsb) {
   if (isUsb) {
     items += '<div onclick="importAllUsb(\'' + tid + '\')">' + t('toolbar.import_all', 'Import All to System') + '</div>';
   } else {
-    items += '<div onclick="showExportModal(\'' + tid + '\',false)">' + t('toolbar.export_all', 'Export All Saves') + '</div>';
+    items += '<div onclick="showExportModal(\'' + tid + '\',false)">' + t('toolbar.export_all', 'Export all saves') + '</div>';
     items += '<div onclick="showExportModal(\'' + tid + '\',true)">' + t('toolbar.export_decrypted', 'Export All Decrypted') + '</div>';
-    items += '<div onclick="cloudBackupTitle(\'' + tid + '\')">' + t('toolbar.cloud_all', 'Cloud Backup All') + '</div>';
+    items += '<div onclick="cloudBackupTitle(\'' + tid + '\')">' + t('toolbar.cloud_all', 'Back up all saves') + '</div>';
   }
   items += '<div class="ctx-del" onclick="deleteTitle(\'' + tid + '\')">' + t('toolbar.delete_all', 'Delete All Saves') + '</div>';
   m.innerHTML = items;
@@ -3507,7 +3452,7 @@ function showTitleMenu(e, titleId, isUsb) {
 
 async function showExportModal(titleId, decrypted) {
   closeCtxMenu();
-  const label = decrypted ? t('toolbar.export_decrypted', 'Export All Decrypted') : t('toolbar.export_all', 'Export All Saves');
+  const label = decrypted ? t('toolbar.export_decrypted', 'Export All Decrypted') : t('toolbar.export_all', 'Export all saves');
   let usbHtml = '<div style="color:var(--dm);font-size:12px;margin-top:8px">' + t('saves.usb_checking', 'Checking USB drives...') + '</div>';
 
   const m = document.createElement('div');
@@ -3518,7 +3463,7 @@ async function showExportModal(titleId, decrypted) {
     + '<div style="font-size:14px;font-weight:700;color:var(--tx);margin-bottom:16px">' + label + '</div>'
     + '<button class="btn grn" style="width:100%;margin-bottom:12px" id="emDl">' + t('common.download', 'Download') + '</button>'
     + '<div id="emUsb">' + usbHtml + '</div>'
-    + '<button class="btn red" style="width:100%;margin-top:12px" id="emCancel">' + t('common.cancel', 'Cancel') + '</button>'
+    + '<button class="btn" style="width:100%;margin-top:12px" id="emCancel">' + t('common.cancel', 'Cancel') + '</button>'
     + '</div>';
   document.body.appendChild(m);
 
@@ -3536,7 +3481,7 @@ async function showExportModal(titleId, decrypted) {
     const el = m.querySelector('#emUsb');
     if (!el) return;
     if (d.usb && d.usb.length > 0) {
-      el.innerHTML = '<div style="font-size:11px;color:var(--dm);margin-bottom:6px;text-transform:uppercase;letter-spacing:1px">' + t('toolbar.dump_usb', 'Dump to USB') + '</div>'
+      el.innerHTML = '<div style="font-size:11px;color:var(--dm);margin-bottom:6px;text-transform:uppercase;letter-spacing:1px">' + t('toolbar.dump_usb', 'Copy to USB') + '</div>'
         + d.usb.map(u => '<button class="btn" style="width:100%;margin-bottom:6px;background:var(--bd);color:var(--tx)" onclick="dumpTitleUsb(\'' + titleId.replace(/'/g, "\\'") + '\',' + u + ',' + decrypted + ')">USB ' + u + '</button>').join('');
     } else {
       el.innerHTML = '<div style="color:var(--dm);font-size:12px">' + t('saves.usb_none', 'No USB drives detected') + '</div>';
@@ -3561,74 +3506,6 @@ async function dumpTitleUsb(titleId, usbNum, decrypted) {
   } catch(e) {
     log('Dump failed: ' + e.message, 'err');
   }
-}
-
-async function showDumpAllUsbModal() {
-  if (bsy || bulkRunning) return;
-  let usbHtml = '<div style="color:var(--dm);font-size:12px;margin-top:8px">Checking USB drives...</div>';
-  const m = document.createElement('div');
-  m.id = 'dumpAllModal';
-  m.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;z-index:999';
-  m.innerHTML =
-    '<div style="background:var(--s1);border:1px solid var(--bd);border-radius:12px;padding:24px;max-width:400px;width:90%">'
-    + '<div style="font-size:14px;font-weight:700;color:var(--tx);margin-bottom:8px">Dump All Saves to USB</div>'
-    + '<div style="font-size:11px;color:var(--dm);margin-bottom:16px">Copies every encrypted save for all titles to the selected USB drive.</div>'
-    + '<div id="daUsb">' + usbHtml + '</div>'
-    + '<button class="btn red" style="width:100%;margin-top:12px" onclick="this.closest(\'#dumpAllModal\').remove()">Cancel</button>'
-    + '</div>';
-  document.body.appendChild(m);
-  try {
-    const r = await fetch('/api/usb_list');
-    const d = await r.json();
-    const el = m.querySelector('#daUsb');
-    if (!el) return;
-    if (d.usb && d.usb.length > 0) {
-      el.innerHTML = d.usb.map(u =>
-        '<button class="btn" style="width:100%;margin-bottom:6px;background:var(--bd);color:var(--tx)" onclick="dumpAllUsb(' + u + ')">USB ' + u + '</button>'
-      ).join('');
-    } else {
-      el.innerHTML = '<div style="color:var(--dm);font-size:12px">No USB drives detected</div>';
-    }
-  } catch(e) {
-    const el = m.querySelector('#daUsb');
-    if (el) el.innerHTML = '<div style="color:var(--er);font-size:12px">Failed to check USB drives</div>';
-  }
-}
-
-async function dumpAllUsb(usbNum) {
-  const m = document.getElementById('dumpAllModal');
-  if (m) m.remove();
-  const titles = visibleBulkTitles();
-  if (!titles.length) { log('No saves to dump', 'err'); return; }
-  bulkRunning = true;
-  bsy = true;
-  updateBulkBar();
-  renderTB();
-  log('Dumping all ' + titles.length + ' title(s) to USB ' + usbNum + '...');
-  let ok = 0, fail = 0, totalCopied = 0;
-  for (let n = 0; n < titles.length; n++) {
-    const tid = titles[n];
-    log('[' + (n + 1) + '/' + titles.length + '] ' + tid);
-    try {
-      const r = await fetch('/api/dump_title_usb?id=' + encodeURIComponent(tid) + '&usb=' + usbNum + '&uid=' + encodeURIComponent(curUid));
-      const d = await r.json();
-      if (d.error) { log('  Failed: ' + d.error, 'err'); fail++; continue; }
-      totalCopied += d.copied || 0;
-      if (d.failed) log('  ' + d.copied + ' copied, ' + d.failed + ' failed', 'err');
-      ok++;
-    } catch(e) {
-      fail++;
-      log('  Failed: ' + e.message, 'err');
-    }
-  }
-  bulkRunning = false;
-  bsy = false;
-  updateBulkBar();
-  renderL();
-  renderTB();
-  renderCt();
-  log('Dump all done: ' + ok + '/' + titles.length + ' titles, ' + totalCopied + ' save(s) copied' + (fail ? ', ' + fail + ' title(s) failed' : ''), fail ? 'err' : 'ok');
-  load();
 }
 
 async function deleteTitle(titleId) {
@@ -3659,7 +3536,7 @@ function showSaveMenu(e, idx) {
   if (s.usb) {
     items += '<div onclick="importSingleUsb(' + idx + ')">' + t('toolbar.import_system', 'Import to System') + '</div>';
   } else {
-    items += '<div onclick="cloudBackupSave(' + idx + ')">' + t('toolbar.cloud_backup', 'Cloud Backup') + '</div>';
+    items += '<div onclick="cloudBackupSave(' + idx + ')">' + t('toolbar.cloud_backup', 'Back up') + '</div>';
   }
   items += '<div class="ctx-del" onclick="deleteSave(' + idx + ')">' + t('common.delete', 'Delete') + '</div>';
   m.innerHTML = items;
@@ -4641,8 +4518,7 @@ function hasPs5BackupTargets(cfg) {
   const targets = cfg.backup_targets || {};
   return !!((targets.local && targets.local.enabled)
     || (targets.usb && targets.usb.enabled)
-    || (targets.ftp && targets.ftp.enabled)
-    || (!targets.ftp && cfg.provider === 'ftp'));
+    || hasFtpServer(cfg));
 }
 
 let queueDraining = false;
@@ -4882,7 +4758,7 @@ async function bulkExportTitle(titleId, decrypted) {
   log('Downloaded ' + titleId + ' (' + fmtB(b.size) + ')', 'ok');
 }
 
-function waitCloudUploadDone() {
+function waitCloudUploadDone(onProgress) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const iv = setInterval(async () => {
@@ -4890,6 +4766,7 @@ function waitCloudUploadDone() {
         const r = await fetch('/api/cloud/status');
         const d = await r.json();
         if (d.running) {
+          if (onProgress) onProgress((d.progress || 0) / 100);
           if (Date.now() - started > 600000) {
             clearInterval(iv);
             reject(new Error('Cloud upload timed out after 10 minutes'));
@@ -4903,24 +4780,115 @@ function waitCloudUploadDone() {
         clearInterval(iv);
         reject(e);
       }
-    }, 2000);
+    }, 1000);
   });
 }
 
-async function bulkCloudBackupTitle(titleId) {
-  await unmountIfNeeded();
-  const handled = await googleDriveBackup('/api/cloud/package_title?id=' + encodeURIComponent(titleId),
-    titleId + '_all_enc.zip',
-    'all saves in ' + titleId);
-  if (handled) return;
+/* The bar at the bottom right that follows a queue of games. */
+function showJob(title, msg, fraction, state) {
+  const pct = Math.round(Math.min(1, Math.max(0, fraction)) * 100);
+  const bar = $('jobbar');
+  bar.hidden = false;
+  bar.className = 'jobbar' + (state ? ' ' + state : '');
+  $('jobTitle').textContent = title;
+  $('jobMsg').textContent = msg;
+  $('jobPct').textContent = pct + '%';
+  $('jobFill').style.width = pct + '%';
+  $('jobTrack').setAttribute('aria-valuenow', pct);
+  $('jobClose').hidden = !state;
+}
+
+function gameName(titleId) {
+  const save = S.find(s => s.title_id === titleId && s.title_name);
+  return save ? save.title_name : titleId;
+}
+
+const BACKUP_NAMES = { cloud: 'Cloud backup', usb: 'USB backup', local: 'Local backup' };
+
+async function uploadTitleTo(titleId, target, onProgress) {
   cloudBusy = true;
-  const r = await fetch('/api/cloud/upload_title?id=' + encodeURIComponent(titleId) + '&mode=enc&uid=' + encodeURIComponent(curUid));
-  const d = await r.json();
-  if (d.error) throw new Error(d.error);
-  log('Cloud backup uploading all saves in ' + titleId + '...');
-  await waitCloudUploadDone();
-  cloudBusy = false;
-  log('Cloud backup done: ' + titleId, 'ok');
+  try {
+    const r = await fetch('/api/cloud/upload_title?id=' + encodeURIComponent(titleId) + '&mode=enc&uid=' + encodeURIComponent(curUid) + '&target=' + target);
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    await waitCloudUploadDone(onProgress);
+  } finally {
+    cloudBusy = false;
+  }
+}
+
+/* Returns a function that backs up one title to the destination, or throws
+ * when that destination cannot be used. */
+async function prepareBackup(dest, cfg) {
+  const targets = cfg.backup_targets || {};
+  if (dest === 'local') return (id, p) => uploadTitleTo(id, 'local', p);
+  if (dest === 'usb') {
+    /* Without the drive, the PS5 would create the folder on internal storage
+     * and report success. */
+    const path = (targets.usb && targets.usb.path) || '/mnt/usb0/garlic-backups';
+    const port = path.match(/^\/mnt\/usb(\d)(\/|$)/);
+    if (!port) throw new Error('The USB folder in Settings must start with /mnt/usb0 to /mnt/usb7');
+    const d = await (await fetch('/api/usb_list')).json();
+    if (!(d.usb || []).map(Number).includes(Number(port[1])))
+      throw new Error('No USB drive at /mnt/usb' + port[1] + '. Plug one in or change the USB folder in Settings');
+    return (id, p) => uploadTitleTo(id, 'usb', p);
+  }
+  const ftp = hasFtpServer(cfg);
+  const drive = ((targets.google_drive && targets.google_drive.enabled) || cfg.provider === 'google_drive')
+    && ((cfg.google_drive || {}).mode || 'browser') === 'browser';
+  if (!ftp && !drive) throw new Error('Add an FTP server or Google Drive in Settings first');
+  return async (id, p) => {
+    if (drive) await googleDriveBackup('/api/cloud/package_title?id=' + encodeURIComponent(id), id + '_all_enc.zip', 'all saves in ' + id);
+    if (ftp) await uploadTitleTo(id, 'ftp', p);
+  };
+}
+
+async function bulkBackup(dest) {
+  if (bsy || bulkRunning || cloudBusy) return;
+  const titles = actionTitles();
+  if (!titles.length) return;
+  bulkRunning = true;
+  bsy = true;
+  updateBulkBar();
+  renderTB();
+  try {
+    await unmountIfNeeded();
+    const cfg = await loadCloudConfigForAction();
+    /* Check every destination first, so the bar knows the real total. */
+    const runs = [], skipped = [];
+    for (const d of dest === 'all' ? ['cloud', 'usb', 'local'] : [dest]) {
+      try { runs.push([d, await prepareBackup(d, cfg)]); }
+      catch (e) { skipped.push(BACKUP_NAMES[d]); log(BACKUP_NAMES[d] + ' skipped: ' + e.message, 'err'); }
+    }
+    const total = runs.length * titles.length;
+    let done = 0, failed = 0;
+    for (const [d, run] of runs) {
+      let ok = 0;
+      for (let n = 0; n < titles.length; n++) {
+        const id = titles[n];
+        const msg = 'Game ' + (n + 1) + ' of ' + titles.length + ': ' + gameName(id);
+        const step = part => showJob(BACKUP_NAMES[d], msg, (done + part) / total);
+        step(0);
+        log(BACKUP_NAMES[d] + ': ' + id + '...');
+        try { await run(id, step); ok++; }
+        catch (e) { failed++; log(BACKUP_NAMES[d] + ' failed for ' + id + ': ' + e.message, 'err'); }
+        done++;
+      }
+      log(BACKUP_NAMES[d] + ' finished: ' + ok + '/' + titles.length + ' game(s)', ok === titles.length ? 'ok' : 'err');
+    }
+    const problems = (failed ? failed + ' failed. ' : '') + (skipped.length ? 'Skipped: ' + skipped.join(', ') + '. ' : '');
+    showJob(problems ? 'Backup finished with problems' : 'Backup complete',
+      problems ? problems + 'See the terminal for details.' : titles.length + ' game(s) backed up',
+      total ? done / total : 0, problems ? 'err' : 'ok');
+  } catch (e) {
+    log('Backup failed: ' + e.message, 'err');
+  } finally {
+    bulkRunning = false;
+    bsy = false;
+    updateBulkBar();
+    renderTB();
+    renderCt();
+  }
 }
 
 async function bulkQueue(kind) {
@@ -4930,7 +4898,7 @@ async function bulkQueue(kind) {
     log('No titles selected for bulk queue', 'err');
     return;
   }
-  const labels = { dec: 'export all decrypted', enc: 'export all saves', cloud: 'cloud backup all' };
+  const labels = { dec: 'export all decrypted', enc: 'export all saves' };
   bulkRunning = true;
   bsy = true;
   updateBulkBar();
@@ -4940,10 +4908,10 @@ async function bulkQueue(kind) {
   for (let n = 0; n < titles.length; n++) {
     const titleId = titles[n];
     log('[' + (n + 1) + '/' + titles.length + '] ' + titleId);
+    showJob('Downloading', 'Game ' + (n + 1) + ' of ' + titles.length + ': ' + gameName(titleId), n / titles.length);
     try {
       if (kind === 'dec') await bulkExportTitle(titleId, true);
       else if (kind === 'enc') await bulkExportTitle(titleId, false);
-      else if (kind === 'cloud') await bulkCloudBackupTitle(titleId);
       ok++;
     } catch (e) {
       fail++;
@@ -4951,6 +4919,7 @@ async function bulkQueue(kind) {
       cloudBusy = false;
     }
   }
+  showJob(fail ? 'Downloads finished with problems' : 'Downloads complete', ok + ' of ' + titles.length + ' game(s) downloaded', 1, fail ? 'err' : 'ok');
   bulkRunning = false;
   bsy = false;
   si = -1;
@@ -4973,7 +4942,7 @@ function dl(b, n) {
 
 /* ── Shutdown ──────────────────────────────────────── */
 async function shutdown() {
-  if (shutdown.pending || !confirm(t('confirm.kill', 'Kill GarlicMgr?'))) return;
+  if (shutdown.pending || !confirm(t('confirm.kill', 'Stop PManager?'))) return;
   shutdown.pending = true;
   const buttons = Array.from(document.querySelectorAll('.shut'));
   const disabled = buttons.map(button => button.disabled);
@@ -5031,24 +5000,24 @@ async function shutdown() {
       const status = checkStatus(await request('/api/shutdown/status', Math.min(5000, remaining)));
       if (status.state === 'failed') {
         log('Shutdown cleanup failed: ' + (status.error || 'Cleanup could not be confirmed')
-          + '. Use Kill GarlicMgr again to retry.', 'err');
+          + '. Use Stop PManager again to retry.', 'err');
         return;
       }
       if (status.state === 'running' && status.pid !== before.pid) {
-        log('GarlicMgr restarted with a new process. Refresh the page to use the new instance.', 'warn');
-        showResult('GarlicMgr restarted', 'A new instance is running. Refresh the page before continuing.');
+        log('PManager restarted with a new process. Refresh the page to use the new instance.', 'warn');
+        showResult('PManager restarted', 'A new instance is running. Refresh the page before continuing.');
         return;
       }
     }
-    log('Still waiting for shutdown cleanup. Completion has not been confirmed; use Kill GarlicMgr again to check or retry.', 'warn');
+    log('Still waiting for shutdown cleanup. Completion has not been confirmed; use Stop PManager again to check or retry.', 'warn');
   } catch (error) {
     if (error && error.shutdownServerError) {
-      log('Shutdown failed: ' + error.message + '. Use Kill GarlicMgr again to retry.', 'err');
+      log('Shutdown failed: ' + error.message + '. Use Stop PManager again to retry.', 'err');
     } else if (accepted) {
       log('Disconnected while waiting for shutdown. This does not confirm a clean exit; refresh the page to check the console.', 'warn');
-      showResult('GarlicMgr disconnected', 'The connection closed while waiting. A clean exit has not been confirmed. Refresh the page to check.');
+      showResult('PManager disconnected', 'The connection closed while waiting. A clean exit has not been confirmed. Refresh the page to check.');
     } else {
-      log('Could not contact GarlicMgr to request shutdown. Refresh the page and retry.', 'err');
+      log('Could not contact PManager to request shutdown. Refresh the page and retry.', 'err');
     }
   } finally {
     shutdown.pending = false;
@@ -5058,12 +5027,12 @@ async function shutdown() {
 
 /* ── Init ──────────────────────────────────────────── */
 async function init() {
-  applyLanguage();
   if (window.innerWidth <= 768) $('drawer').classList.add('collapsed');
   else drawerOpen = true;
   updateDrawer();
   await loadUsers();
   await load();
+  await loadHome();
   setInterval(() => {
     if (tab !== 'settings') return;
     refreshAutoStatus();

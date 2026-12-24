@@ -400,7 +400,7 @@ int garlic_instance_acquire(const char *lock_path, unsigned port, unsigned wait_
     int fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
     if (fd < 0)
         return garlic_instance_failure(-1, error, cap,
-                                       "Cannot open the local Garlic instance lock safely.");
+                                       "Cannot open the local PManager instance lock safely.");
     if (!garlic_instance_same_file(fd, lock_path))
         return garlic_instance_failure(
             fd, error, cap, "The instance lock is linked, replaced or not a regular file.");
@@ -424,11 +424,11 @@ int garlic_instance_acquire(const char *lock_path, unsigned port, unsigned wait_
         }
         if (locked < 0)
             return garlic_instance_failure(fd, error, cap,
-                                           "The system could not claim the Garlic instance lock.");
+                                           "The system could not claim the PManager instance lock.");
         if (garlic_instance_now_ms() >= deadline)
             return garlic_instance_failure(
                 fd, error, cap,
-                "Timed out waiting for the old Garlic instance to shut down safely.");
+                "Timed out waiting for the old PManager instance to shut down safely.");
         char body[GARLIC_INSTANCE_BODY_MAX + 1];
         int status = 0;
         garlic_instance_identity_t identity;
@@ -444,11 +444,11 @@ int garlic_instance_acquire(const char *lock_path, unsigned port, unsigned wait_
             if (!strcmp(identity.phase, "failed"))
                 return garlic_instance_failure(
                     fd, error, cap,
-                    "The old Garlic instance reported cleanup failure; replacement was stopped.");
+                    "The old PManager instance reported cleanup failure; replacement was stopped.");
             if (accepted && strcmp(old_cookie, identity.cookie))
                 return garlic_instance_failure(
                     fd, error, cap,
-                    "A different Garlic instance took ownership while waiting; this launch stopped.");
+                    "A different PManager instance took ownership while waiting; this launch stopped.");
             if (!accepted) {
                 memcpy(old_cookie, identity.cookie, sizeof(old_cookie));
                 if (!strcmp(identity.phase, "draining"))
@@ -460,7 +460,7 @@ int garlic_instance_acquire(const char *lock_path, unsigned port, unsigned wait_
                         if (status != 200 || garlic_instance_json(body, &reply) ||
                             (reply.seen & 48) != 48 || !reply.ok || !reply.pending)
                             return garlic_instance_failure(
-                                fd, error, cap, "The old Garlic instance refused a safe shutdown.");
+                                fd, error, cap, "The old PManager instance refused a safe shutdown.");
                         accepted = 1;
                     }
                 }

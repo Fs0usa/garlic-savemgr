@@ -1,5 +1,5 @@
 /*
- * Garlic SaveMgr for PS5 - save decrypt/encrypt/browse with embedded web UI
+ * PManager for PS5 - save decrypt/encrypt/browse with embedded web UI
  * Open http://<ps5-ip>:8082/ in any browser — no local app needed
  * by earthonion
  */
@@ -122,6 +122,12 @@
      if (n > 0) {
          if ((size_t)n >= sizeof(tmp)) n = (int)sizeof(tmp) - 1;
          pthread_mutex_lock(&g_log_mtx);
+         /* Keep the newest lines: when full, drop the oldest half. */
+         if (g_logpos + n >= LOG_BUF_SIZE) {
+             int keep = g_logpos < LOG_BUF_SIZE / 2 ? g_logpos : LOG_BUF_SIZE / 2;
+             memmove(g_logbuf, g_logbuf + g_logpos - keep, (size_t)keep);
+             g_logpos = keep;
+         }
          for (int i = 0; i < n && g_logpos < LOG_BUF_SIZE - 1; i++)
              g_logbuf[g_logpos++] = tmp[i];
          pthread_mutex_unlock(&g_log_mtx);
@@ -189,14 +195,14 @@
      const char *db_path = "/system_data/priv/mms/app.db";
      sqlite3 *db = NULL;
      if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-         printf("[GarlicMgr] Cannot open app.db: %s\n", sqlite3_errmsg(db));
+         printf("[PManager] Cannot open app.db: %s\n", sqlite3_errmsg(db));
          if (db) sqlite3_close(db);
          return;
      }
      sqlite3_stmt *stmt = NULL;
      const char *sql = "SELECT titleId, titleName FROM tbl_contentinfo WHERE titleName IS NOT NULL";
      if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-         printf("[GarlicMgr] SQL error: %s\n", sqlite3_errmsg(db));
+         printf("[PManager] SQL error: %s\n", sqlite3_errmsg(db));
          sqlite3_close(db);
          return;
      }
@@ -217,7 +223,7 @@
      }
      sqlite3_finalize(stmt);
      sqlite3_close(db);
-     printf("[GarlicMgr] Loaded %d title names from app.db\n", g_title_count);
+     printf("[PManager] Loaded %d title names from app.db\n", g_title_count);
  }
 
  static const char *lookup_title(const char *title_id) {
@@ -252,13 +258,13 @@
              int key_aid = (i - 1) * 65536 + 125830400;
              uint64_t aid = 0;
              if (sceRegMgrGetBin(key_aid, &aid, sizeof(aid)) < 0) return -1;
-             printf("[GarlicMgr] Registry: user '%s' = account %d, aid=%llx\n",
+             printf("[PManager] Registry: user '%s' = account %d, aid=%llx\n",
                     username, i, (unsigned long long)aid);
              *account_id = aid;
              return 0;
          }
      }
-     printf("[GarlicMgr] Registry: no account found for user '%s'\n", username);
+     printf("[PManager] Registry: no account found for user '%s'\n", username);
      return -1;
  }
 
@@ -272,7 +278,7 @@
      vsnprintf(req.message, sizeof(req.message), fmt, a);
      va_end(a);
      sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
-     printf("[GarlicMgr] %s\n", req.message);
+     printf("[PManager] %s\n", req.message);
  }
 
  /* ── Cloud backup config/status ────────────────────────────────── */
@@ -284,6 +290,7 @@
      char remote_path[512];
      int use_tls;
  } cloud_ftp_config_t;
+#define CLOUD_MAX_FTP 5
 
  typedef struct {
      char type[32];
@@ -336,6 +343,8 @@
      char watch_titles[CLOUD_MAX_TITLES][32];
      int watch_title_count;
      cloud_ftp_config_t ftp;
+    cloud_ftp_config_t ftps[CLOUD_MAX_FTP]; /* every filled server; ftp is the first */
+    int ftp_count;
      cloud_drive_config_t drive;
      cloud_auto_config_t auto_backup;
      cloud_targets_config_t targets;
@@ -562,6 +571,53 @@
      return got == (size_t)st.st_size ? 0 : -4;
  }
 
+/* Reads "ftp_servers": [ {...}, ... ]. Configs written before the list existed
+ * only have "ftp". Any server with a host is used, and turns backup on. */
+static void cloud_read_ftp_list(const char *json, cloud_config_t *cfg) {
+    const char *p = json_find_key(json, "ftp_servers");
+    cfg->ftp_count = 0;
+    if (p && *p == '[') {
+        p = json_skip_ws(p + 1);
+        while (*p == '{' && cfg->ftp_count < CLOUD_MAX_FTP) {
+            const char *start = p;
+            int in_string = 0;
+            for (; *p; p++) {
+                if (in_string) {
+                    if (*p == '\\' && p[1]) p++;
+                    else if (*p == '"') in_string = 0;
+                } else if (*p == '"') in_string = 1;
+                else if (*p == '}') break;
+            }
+            if (!*p) break;
+            char obj[2048];
+            size_t len = (size_t)(p - start) + 1;
+            if (len < sizeof(obj)) {
+                memcpy(obj, start, len);
+                obj[len] = 0;
+                cloud_ftp_config_t *f = &cfg->ftps[cfg->ftp_count];
+                memset(f, 0, sizeof(*f));
+                json_get_string(obj, "host", f->host, sizeof(f->host));
+                f->port = json_get_int_default(obj, "port", 21);
+                json_get_string(obj, "user", f->user, sizeof(f->user));
+                json_get_string(obj, "pass", f->pass, sizeof(f->pass));
+                json_get_string(obj, "remote_path", f->remote_path, sizeof(f->remote_path));
+                if (!f->remote_path[0]) snprintf(f->remote_path, sizeof(f->remote_path), "/");
+                if (f->host[0]) cfg->ftp_count++;
+            }
+            p = json_skip_ws(p + 1);
+            if (*p == ',') p = json_skip_ws(p + 1);
+        }
+    } else if (cfg->ftp.host[0]) {
+        cfg->ftps[0] = cfg->ftp;
+        cfg->ftp_count = 1;
+    }
+    if (cfg->ftp_count) {
+        cfg->ftp = cfg->ftps[0];
+        cfg->enabled = 1;
+    }
+    cfg->targets.ftp_enabled = cfg->ftp_count > 0;
+}
+
  static int cloud_load_config(cloud_config_t *cfg, char *err, size_t err_sz) {
      memset(cfg, 0, sizeof(*cfg));
      snprintf(cfg->provider, sizeof(cfg->provider), "ftp");
@@ -592,6 +648,7 @@
      cloud_read_ftp_fields(json, &cfg->ftp);
      cloud_read_drive_fields(json, &cfg->drive);
      cloud_read_backup_targets(json, cfg);
+     cloud_read_ftp_list(json, cfg);
      json_get_object_string(json, "service_account", "type", cfg->drive.service_account.type, sizeof(cfg->drive.service_account.type));
      json_get_object_string(json, "service_account", "project_id", cfg->drive.service_account.project_id, sizeof(cfg->drive.service_account.project_id));
      json_get_object_string(json, "service_account", "private_key_id", cfg->drive.service_account.private_key_id, sizeof(cfg->drive.service_account.private_key_id));
@@ -617,20 +674,6 @@
      if (!cfg->enabled) return 0;
      if (strcmp(cfg->provider, "google_drive") != 0)
          snprintf(cfg->provider, sizeof(cfg->provider), "ftp");
-     if (cfg->targets.ftp_enabled) {
-         if (cfg->ftp.use_tls) {
-             snprintf(err, err_sz, "FTP TLS is not supported in Phase 1");
-             return -2;
-         }
-         if (!cfg->ftp.host[0] || !cfg->ftp.user[0] || !cfg->ftp.pass[0]) {
-             snprintf(err, err_sz, "FTP host/user/pass are required");
-             return -3;
-         }
-         if (cfg->ftp.port <= 0 || cfg->ftp.port > 65535) {
-             snprintf(err, err_sz, "Invalid FTP port");
-             return -4;
-         }
-     }
      if (cfg->targets.drive_enabled || strcmp(cfg->provider, "google_drive") == 0) {
          if (strcmp(cfg->drive.mode, "direct") != 0)
              snprintf(cfg->drive.mode, sizeof(cfg->drive.mode), "browser");
@@ -689,6 +732,23 @@
      json_escape(cfg->drive.service_account.client_x509_cert_url, sa_client_cert, sizeof(sa_client_cert));
      json_escape(cfg->drive.service_account.universe_domain, sa_universe, sizeof(sa_universe));
 
+    char servers[CLOUD_MAX_FTP * 2048];
+    size_t used = 0;
+    servers[0] = 0;
+    for (int i = 0; i < cfg->ftp_count; i++) {
+        const cloud_ftp_config_t *f = &cfg->ftps[i];
+        char h[512], u[256], pw[256], rp[1024];
+        json_escape(f->host, h, sizeof(h));
+        json_escape(f->user, u, sizeof(u));
+        json_escape(redact && f->pass[0] ? "********" : f->pass, pw, sizeof(pw));
+        json_escape(f->remote_path, rp, sizeof(rp));
+        int n = snprintf(servers + used, sizeof(servers) - used,
+            "%s{ \"host\": \"%s\", \"port\": %d, \"user\": \"%s\", \"pass\": \"%s\", \"remote_path\": \"%s\" }",
+            i ? ", " : "", h, f->port, u, pw, rp);
+        if (n < 0 || (size_t)n >= sizeof(servers) - used) return -1;
+        used += (size_t)n;
+    }
+
      int pos = snprintf(out, out_sz,
          "{\n"
          "  \"enabled\": %s,\n"
@@ -711,6 +771,7 @@
          "    \"remote_path\": \"%s\",\n"
          "    \"use_tls\": %s\n"
          "  },\n"
+        "  \"ftp_servers\": [%s],\n"
          "  \"auto_backup\": {\n"
          "    \"enabled\": %s,\n"
          "    \"auto_enabled\": %s,\n"
@@ -750,6 +811,7 @@
          "}\n",
          ftp_host, cfg->ftp.port, ftp_user, ftp_pass, ftp_path,
          cfg->ftp.use_tls ? "true" : "false",
+         servers,
          cfg->auto_backup.enabled ? "true" : "false",
          cfg->auto_backup.enabled ? "true" : "false",
          cfg->auto_backup.poll_seconds,
@@ -768,8 +830,18 @@
 
  static void cloud_merge_secrets(cloud_config_t *dst, const cloud_config_t *old_cfg) {
      if (old_cfg) {
-         if (is_redacted_secret(dst->ftp.pass))
-             snprintf(dst->ftp.pass, sizeof(dst->ftp.pass), "%s", old_cfg->ftp.pass);
+        for (int i = 0; i < dst->ftp_count; i++) {
+            cloud_ftp_config_t *f = &dst->ftps[i];
+            if (!is_redacted_secret(f->pass)) continue;
+            f->pass[0] = 0;
+            for (int j = 0; j < old_cfg->ftp_count; j++) {
+                if (!strcmp(f->host, old_cfg->ftps[j].host) && !strcmp(f->user, old_cfg->ftps[j].user)) {
+                    snprintf(f->pass, sizeof(f->pass), "%s", old_cfg->ftps[j].pass);
+                    break;
+                }
+            }
+        }
+        if (dst->ftp_count) dst->ftp = dst->ftps[0];
          if (is_redacted_secret(dst->drive.client_secret))
              snprintf(dst->drive.client_secret, sizeof(dst->drive.client_secret), "%s", old_cfg->drive.client_secret);
          if (is_redacted_secret(dst->drive.refresh_token))
@@ -804,6 +876,7 @@
      cloud_read_ftp_fields(json, &cfg->ftp);
      cloud_read_drive_fields(json, &cfg->drive);
      cloud_read_backup_targets(json, cfg);
+     cloud_read_ftp_list(json, cfg);
      json_get_object_string(json, "service_account", "type", cfg->drive.service_account.type, sizeof(cfg->drive.service_account.type));
      json_get_object_string(json, "service_account", "project_id", cfg->drive.service_account.project_id, sizeof(cfg->drive.service_account.project_id));
      json_get_object_string(json, "service_account", "private_key_id", cfg->drive.service_account.private_key_id, sizeof(cfg->drive.service_account.private_key_id));
@@ -829,10 +902,12 @@
          snprintf(cfg->provider, sizeof(cfg->provider), "ftp");
      if (strcmp(cfg->drive.mode, "direct") != 0)
          snprintf(cfg->drive.mode, sizeof(cfg->drive.mode), "browser");
-     if (cfg->targets.ftp_enabled && (cfg->ftp.port <= 0 || cfg->ftp.port > 65535)) {
-         snprintf(err, err_sz, "Invalid FTP port");
-         return -1;
-     }
+    for (int i = 0; i < cfg->ftp_count; i++) {
+        if (cfg->ftps[i].port <= 0 || cfg->ftps[i].port > 65535) {
+            snprintf(err, err_sz, "Invalid FTP port for %s", cfg->ftps[i].host);
+            return -1;
+        }
+    }
      if (!cfg->ftp.remote_path[0])
          snprintf(cfg->ftp.remote_path, sizeof(cfg->ftp.remote_path), "/");
      if (!cfg->targets.local.path[0])
@@ -871,7 +946,7 @@
      pthread_mutex_lock(&g_cloud_mtx);
      if(g_cloud_state.running||garlic_lifecycle_stopping()){
          pthread_mutex_unlock(&g_cloud_mtx);
-         snprintf(error,cap,"Cloud upload already running or Garlic SaveMgr is shutting down");return -1;
+         snprintf(error,cap,"Cloud upload already running or PManager is shutting down");return -1;
      }
      g_cloud_state.running = 1;
      g_cloud_state.progress = 0;
@@ -1324,7 +1399,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
                      int valid = correct_fd >= 0 && pread(correct_fd, &header, 1, 0) == 1 && header == 0x01;
                      if (correct_fd >= 0) close(correct_fd);
                      if (valid) {
-                         logprintf("[GarlicMgr] Ignoring misplaced PS4 duplicate: %s (complete copy in savedata)\n", filepath);
+                         logprintf("[PManager] Ignoring misplaced PS4 duplicate: %s (complete copy in savedata)\n", filepath);
                          g_save_count--;
                      }
                  }
@@ -1642,7 +1717,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              close(hfd);
          }
      }
-     logprintf("[GarlicMgr] mount: %s detected as %s\n", bname, is_ps4 ? "PS4" : "PS5");
+     logprintf("[PManager] mount: %s detected as %s\n", bname, is_ps4 ? "PS4" : "PS5");
 
      /* Elevate credentials */
      kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
@@ -1662,10 +1737,10 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 
      if (!is_on_data) {
          snprintf(g_local_copy, sizeof(g_local_copy), "/data/save_files/%s", s->save_name);
-         logprintf("[GarlicMgr] Copying %s -> %s\n", s->path, g_local_copy);
+         logprintf("[PManager] Copying %s -> %s\n", s->path, g_local_copy);
          mkdir("/data/save_files", 0777);
          if (copy_file(s->path, g_local_copy) < 0) {
-             logprintf("[GarlicMgr] Copy failed (errno %d: %s)\n", errno, strerror(errno));
+             logprintf("[PManager] Copy failed (errno %d: %s)\n", errno, strerror(errno));
              return -3;
          }
          chmod(g_local_copy, 0755);
@@ -1686,7 +1761,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
                  snprintf(g_mount_error, sizeof(g_mount_error),
                           "Cannot copy PS4 key for %.80s/%.80s (errno=%d). Check the installed .bin companion.",
                           s->title_id, savename, copy_errno);
-                 logprintf("[GarlicMgr] %s Source: %s Destination: %s\n", g_mount_error, src_bin, dst_bin);
+                 logprintf("[PManager] %s Source: %s Destination: %s\n", g_mount_error, src_bin, dst_bin);
                  /* Never try a leftover key belonging to another title/slot. */
                  unlink(dst_bin);
                  unlink(g_local_copy);
@@ -1694,7 +1769,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
                  return -4;
              }
              chmod(dst_bin, 0755);
-             logprintf("[GarlicMgr] Copied .bin key %s -> %s\n", src_bin, dst_bin);
+             logprintf("[PManager] Copied .bin key %s -> %s\n", src_bin, dst_bin);
          }
      }
 
@@ -1723,7 +1798,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          if (fd < 0) {
              snprintf(g_mount_error, sizeof(g_mount_error),
                       "Cannot open PS4 .bin key (errno=%d). Re-import the save with its companion key.", errno);
-             logprintf("[GarlicMgr] mount: cannot open sealed key %s (errno=%d)\n", bin_path, errno);
+             logprintf("[PManager] mount: cannot open sealed key %s (errno=%d)\n", bin_path, errno);
              free(data);
              return -4;
          }
@@ -1731,11 +1806,11 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          close(fd);
          if (r != 0x60) {
              snprintf(g_mount_error, sizeof(g_mount_error), "PS4 .bin key is incomplete: read %d of 96 bytes", r);
-             logprintf("[GarlicMgr] mount: short read on .bin (%d)\n", r);
+             logprintf("[PManager] mount: short read on .bin (%d)\n", r);
              free(data);
              return -5;
          }
-         logprintf("[GarlicMgr] mount: PS4 sealed key from %s (keyset=%d)\n",
+         logprintf("[PManager] mount: PS4 sealed key from %s (keyset=%d)\n",
                 bin_path, (data[9] << 8) | data[8]);
 
          /* Decrypt PS4 sealed key via pfsmgr */
@@ -1746,32 +1821,32 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              if (ret >= 0) {
                  memcpy(decrypted_key, data + 0x60, 0x20);
                  key_ok = 1;
-                 logprintf("[GarlicMgr] mount: PS4 key decrypted OK\n");
+                 logprintf("[PManager] mount: PS4 key decrypted OK\n");
              } else {
-                 logprintf("[GarlicMgr] mount: PS4 key decrypt failed (ret=%d)\n", ret);
+                 logprintf("[PManager] mount: PS4 key decrypt failed (ret=%d)\n", ret);
              }
          } else {
-             logprintf("[GarlicMgr] mount: cannot open /dev/pfsmgr\n");
+             logprintf("[PManager] mount: cannot open /dev/pfsmgr\n");
          }
      } else {
          /* PS5: read key from offset 0x800 in image */
          int fd = open(mount_src, O_RDONLY);
          if (fd < 0) {
-             logprintf("[GarlicMgr] mount: cannot open %s (errno=%d)\n", mount_src, errno);
+             logprintf("[PManager] mount: cannot open %s (errno=%d)\n", mount_src, errno);
              free(data); return -4;
          }
          int ret = pread(fd, data, 0x60, 0x800);
          close(fd);
          if (ret != 0x60) {
-             logprintf("[GarlicMgr] mount: short read key from %s (%d)\n", mount_src, ret);
+             logprintf("[PManager] mount: short read key from %s (%d)\n", mount_src, ret);
              free(data); return -5;
          }
-         logprintf("[GarlicMgr] mount: PS5 key from %s (keyset=%d)\n",
+         logprintf("[PManager] mount: PS5 key from %s (keyset=%d)\n",
                 mount_src, (data[9] << 8) | data[8]);
 
          int pfsmgr = open("/dev/pfsmgr", O_RDWR);
          if (pfsmgr < 0) {
-             logprintf("[GarlicMgr] mount: cannot open /dev/pfsmgr (errno=%d)\n", errno);
+             logprintf("[PManager] mount: cannot open /dev/pfsmgr (errno=%d)\n", errno);
              free(data); return -6;
          }
          ret = ioctl(pfsmgr, 0xc0845302, data);
@@ -1779,16 +1854,16 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          if (ret >= 0) {
              memcpy(decrypted_key, data + 0x60, 0x20);
              key_ok = 1;
-             logprintf("[GarlicMgr] mount: PS5 key decrypted OK\n");
+             logprintf("[PManager] mount: PS5 key decrypted OK\n");
          } else {
-             logprintf("[GarlicMgr] mount: PS5 key decrypt failed (ret=%d, errno=%d)\n", ret, errno);
+             logprintf("[PManager] mount: PS5 key decrypt failed (ret=%d, errno=%d)\n", ret, errno);
          }
      }
 
      free(data);
 
      if (!key_ok) {
-         logprintf("[GarlicMgr] mount: key decryption failed for %s\n", mount_src);
+         logprintf("[PManager] mount: key decryption failed for %s\n", mount_src);
      }
 
      snprintf(g_mount_point, sizeof(g_mount_point), "/data/mount_sd");
@@ -1810,7 +1885,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      signal(SIGPIPE, SIG_IGN);
 
      if (ret >= 0) {
-         logprintf("[GarlicMgr] Mounted OK (handle=%d, key_ok=%d)\n", ret, key_ok);
+         logprintf("[PManager] Mounted OK (handle=%d, key_ok=%d)\n", ret, key_ok);
          snprintf(g_mounted_path, sizeof(g_mounted_path), "%s", s->path);
          snprintf(g_encrypted_name, sizeof(g_encrypted_name), "%s", s->save_name);
          g_mounted = 1;
@@ -1821,7 +1896,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
               "sceFsMountSaveData failed: %d (0x%x), %s, key_decrypted=%s, errno=%d",
               ret, ret, is_ps4 ? "PS4" : "PS5", key_ok ? "yes" : "no", errno);
      ps5param_clear_cache();
-     logprintf("[GarlicMgr] Mount failed (0x%x, key_ok=%d, errno=%d: %s)\n", ret, key_ok, errno, strerror(errno));
+     logprintf("[PManager] Mount failed (0x%x, key_ok=%d, errno=%d: %s)\n", ret, key_ok, errno, strerror(errno));
      return ret;
  }
 
@@ -1833,7 +1908,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      sceFsInitUmountSaveDataOpt(&uopt);
      int ret = sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
      if (ret < 0) {
-         logprintf("[GarlicMgr] Native save unmount failed: 0x%x\n",ret);
+         logprintf("[PManager] Native save unmount failed: 0x%x\n",ret);
          return ret;
      }
      sync();
@@ -1841,7 +1916,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      /* Read-only backup mounts discard the temporary image instead of copying it back. */
      if (g_local_copy[0] && g_mounted_path[0]) {
          if (!g_mount_discard_changes) {
-             printf("[GarlicMgr] Copying back %s -> %s\n", g_local_copy, g_mounted_path);
+             printf("[PManager] Copying back %s -> %s\n", g_local_copy, g_mounted_path);
              copy_file(g_local_copy, g_mounted_path);
          }
          unlink(g_local_copy);
@@ -1878,7 +1953,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          }
      }
      if (track) g_enc_ps4 = is_ps4;
-     logprintf("[GarlicMgr] mount_by_path: %s detected as %s\n", bname, is_ps4 ? "PS4" : "PS5");
+     logprintf("[PManager] mount_by_path: %s detected as %s\n", bname, is_ps4 ? "PS4" : "PS5");
 
      kernel_set_ucred_authid(getpid(), 0x4800000000000010ULL);
      uint8_t caps[16];
@@ -1910,18 +1985,18 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 
          int fd = open(bin_path, O_RDONLY);
          if (fd < 0) {
-             logprintf("[GarlicMgr] mount: cannot open sealed key %s\n", bin_path);
+             logprintf("[PManager] mount: cannot open sealed key %s\n", bin_path);
              free(data);
              return -1;
          }
          int r = read(fd, data, 0x60);
          close(fd);
          if (r != 0x60) {
-             logprintf("[GarlicMgr] mount: short read on .bin (%d)\n", r);
+             logprintf("[PManager] mount: short read on .bin (%d)\n", r);
              free(data);
              return -2;
          }
-         logprintf("[GarlicMgr] mount: PS4 sealed key from %s (keyset=%d)\n",
+         logprintf("[PManager] mount: PS4 sealed key from %s (keyset=%d)\n",
                 bin_path, (data[9] << 8) | data[8]);
 
          /* Decrypt PS4 sealed key via pfsmgr */
@@ -1932,12 +2007,12 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              if (ret >= 0) {
                  memcpy(decrypted_key, data + 0x60, 0x20);
                  key_ok = 1;
-                 logprintf("[GarlicMgr] mount: PS4 key decrypted OK\n");
+                 logprintf("[PManager] mount: PS4 key decrypted OK\n");
              } else {
-                 logprintf("[GarlicMgr] mount: PS4 key decrypt failed (ret=%d)\n", ret);
+                 logprintf("[PManager] mount: PS4 key decrypt failed (ret=%d)\n", ret);
              }
          } else {
-             logprintf("[GarlicMgr] mount: cannot open /dev/pfsmgr\n");
+             logprintf("[PManager] mount: cannot open /dev/pfsmgr\n");
          }
      } else {
          /* PS5: read key from offset 0x800 in image */
@@ -1964,7 +2039,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          if (ret >= 0) {
              memcpy(decrypted_key, data + 0x60, 0x20);
              key_ok = 1;
-             if (require_key) logprintf("[GarlicMgr] Generated PS5 sealed key recovered; using recovered image key\n");
+             if (require_key) logprintf("[PManager] Generated PS5 sealed key recovered; using recovered image key\n");
          } else if (require_key) {
              snprintf(g_mount_error,sizeof(g_mount_error),"New PS5 image key recovery failed: pfsmgr ret=%d errno=%d",ret,key_errno);
          }
@@ -1973,7 +2048,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      free(data);
 
      if (!key_ok) {
-         logprintf("[GarlicMgr] mount: key decryption failed for %s\n", path);
+         logprintf("[PManager] mount: key decryption failed for %s\n", path);
          if (require_key) {
              if (!g_mount_error[0]) snprintf(g_mount_error,sizeof(g_mount_error),"Generated PS5 image key recovery failed; zero-key fallback blocked");
              return -11;
@@ -1999,7 +2074,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      signal(SIGPIPE, SIG_IGN);
 
      if (ret >= 0) {
-         logprintf("[GarlicMgr] mount: mounted %s (handle=%d, key_ok=%d)\n", path, ret, key_ok);
+         logprintf("[PManager] mount: mounted %s (handle=%d, key_ok=%d)\n", path, ret, key_ok);
          if (track) {
              snprintf(g_mount_point, sizeof(g_mount_point), "%s", mount_point);
              snprintf(g_mounted_path, sizeof(g_mounted_path), "%s", path);
@@ -2011,7 +2086,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          return 0;
      }
      if (track) ps5param_clear_cache();
-     logprintf("[GarlicMgr] mount: failed 0x%x (key_ok=%d)\n", ret, key_ok);
+     logprintf("[PManager] mount: failed 0x%x (key_ok=%d)\n", ret, key_ok);
      return ret;
  }
 
@@ -2261,7 +2336,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  int chives_verify_created(const char *image,const chives_geometry_t *expected) {
      chives_geometry_t actual;
      if (chives_read_image(image,&actual) < 0) return -1;
-     logprintf("[GarlicMgr] Created PFS: version=%llu block=%u blocks=%llu mode=0x%x backup=%u\n",
+     logprintf("[PManager] Created PFS: version=%llu block=%u blocks=%llu mode=0x%x backup=%u\n",
                (unsigned long long)actual.version,actual.block_size_bytes,
                (unsigned long long)actual.block_count,(unsigned)actual.mode_raw,
                actual.backup_header_count);
@@ -2269,7 +2344,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          actual.block_size_bytes != expected->block_size_bytes ||
          actual.block_count != expected->block_count ||
          (expected->has_fs_ext && (!actual.has_fs_ext || actual.fs_ext != expected->fs_ext))) {
-         logprintf("[GarlicMgr] Formatter did not preserve requested PFS geometry\n");
+         logprintf("[PManager] Formatter did not preserve requested PFS geometry\n");
          return -1;
      }
      return 0;
@@ -2333,13 +2408,13 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          int patched = pass == 0 ? patch_sfo_owner_params(path, account, uid, params) :
                                    patch_sfo_owner_identity(path, account, uid, params);
          if (patched < 0) return -1;
-         logprintf("[GarlicMgr] PS4 ownership %s from local %s/%s for user %x\n",
+         logprintf("[PManager] PS4 ownership %s from local %s/%s for user %x\n",
                    pass == 0 ? "restored" : "partially recovered (unverified)",
                    donor.title_id, donor.dir_name, uid);
          return pass == 0 ? 0 : 1;
      }
      }
-     logprintf("[GarlicMgr] No local PS4 ownership template for %s/%s and user %x\n",
+     logprintf("[PManager] No local PS4 ownership template for %s/%s and user %x\n",
                incoming.title_id, incoming.dir_name, uid);
      return -2;
  }
@@ -2409,7 +2484,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              if (valid) {
                  memcpy(g_params_hmac, candidate, 32);
                  g_params_hmac_valid = 1;
-                 logprintf("[GarlicMgr] Cached PARAMS HMAC: %02x%02x%02x%02x...\n",
+                 logprintf("[PManager] Cached PARAMS HMAC: %02x%02x%02x%02x...\n",
                            candidate[0], candidate[1], candidate[2], candidate[3]);
              }
              break;
@@ -2448,7 +2523,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          if (valid) {
              memcpy(g_params_hmac, candidate, 32);
              g_params_hmac_valid = 1;
-             logprintf("[GarlicMgr] Cached PARAMS HMAC from blob: %02x%02x%02x%02x...\n",
+             logprintf("[PManager] Cached PARAMS HMAC from blob: %02x%02x%02x%02x...\n",
                        candidate[0], candidate[1], candidate[2], candidate[3]);
          }
          break;
@@ -2465,7 +2540,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      uint8_t check[4096];
      garlic_upload_write(fd, buf, len, &u);
      if (garlic_upload_finish(fd, path, &u, check, sizeof(check)) < 0) return -1;
-     logprintf("[GarlicMgr] Installed real param.sfo (%u B) -> %s\n", len, path);
+     logprintf("[PManager] Installed real param.sfo (%u B) -> %s\n", len, path);
      return 0;
  }
 
@@ -2487,7 +2562,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      if (close(fd) < 0) ok = 0;
      int valid = ok && sfo_bytes_valid(buf, total);
      if (!valid)
-         logprintf("[GarlicMgr] read_sfo_file failed: path=%s ok=%d bytes=%zu sfo_valid=%d\n",
+         logprintf("[PManager] read_sfo_file failed: path=%s ok=%d bytes=%zu sfo_valid=%d\n",
                    path, ok, total, total ? sfo_bytes_valid(buf, total) : 0);
      return valid ? (int)total : -1;
  }
@@ -2546,11 +2621,11 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      chives_geometry_t geometry;
      if (image[0] && chives_read_image(image,&geometry) == 0)
          capacity=geometry.block_count*geometry.block_size_bytes;
-     logprintf("[GarlicMgr] Save usage input: sfo_blocks=%llu fs_unit=%llu fs_blocks=%llu fs_free=%llu payload=%llu capacity=%llu\n",
+     logprintf("[PManager] Save usage input: sfo_blocks=%llu fs_unit=%llu fs_blocks=%llu fs_free=%llu payload=%llu capacity=%llu\n",
         (unsigned long long)sfo->blocks,(unsigned long long)unit,(unsigned long long)blocks,
         (unsigned long long)free_blocks,(unsigned long long)payload,(unsigned long long)capacity);
     if (garlic_save_usage(sfo->blocks,sfo->system_blocks,unit,blocks,free_blocks,payload,capacity,usage) < 0) return -1;
-     logprintf("[GarlicMgr] Save usage: blocks=%llu free=%llu occupied_KiB=%llu system_blocks=%llu (%s)\n",
+     logprintf("[PManager] Save usage: blocks=%llu free=%llu occupied_KiB=%llu system_blocks=%llu (%s)\n",
          (unsigned long long)usage->blocks,(unsigned long long)usage->free_blocks,
          (unsigned long long)usage->size_kib,(unsigned long long)usage->system_blocks,
          usage->estimated ? "payload estimate" : "mounted filesystem");
@@ -2620,7 +2695,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      if (unmount_save() < 0 || rename(copy,tmp) < 0) { unlink(copy); return -1; }
      int ret=mount_by_path(tmp);
      if (ret >= 0)
-         logprintf("[GarlicMgr] Imported nested PS5 save image from outer container\n");
+         logprintf("[PManager] Imported nested PS5 save image from outer container\n");
      return ret;
  }
 
@@ -2760,7 +2835,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      if (fd < 0) return -1;
      write(fd, buf, total);
      close(fd);
-     logprintf("[GarlicMgr] Generated param.sfo: %s (title=%s dir=%s fmt=%s)\n",
+     logprintf("[PManager] Generated param.sfo: %s (title=%s dir=%s fmt=%s)\n",
                path, title_id, dir_name, fmt_str);
      return 0;
  }
@@ -2912,7 +2987,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
              snprintf(entries[count].name,sizeof(entries[count].name),"PS5PARAM_SIZE");
              entries[count++].size = (uint32_t)strlen(original_size);
          } else {
-             logprintf("[GarlicMgr] CoW sidecar key capture failed: %d image=%s\n",key_result,image);
+             logprintf("[PManager] CoW sidecar key capture failed: %d image=%s\n",key_result,image);
          }
      }
 
@@ -3155,9 +3230,20 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      save_entry_t save;
      char title_id[32];
     char user_id[16];
- } cloud_job_args_t;
+     char target[8];     /* "" = every destination ticked in Settings */
+} cloud_job_args_t;
 
  static int cloud_start_job(cloud_job_args_t *job, char *err, size_t err_sz);
+
+/* Optional &target=ftp|usb|local. An unknown value is an error, so a bad
+ * request never falls back to writing to every destination. */
+static int cloud_request_target(const char *url, char *out, size_t out_sz) {
+    out[0] = 0;
+    const char *p = strstr(url, "&target=");
+    if (!p) return 0;
+    url_param_decode(p + 8, out, out_sz);
+    return (!strcmp(out, "ftp") || !strcmp(out, "usb") || !strcmp(out, "local")) ? 0 : -1;
+}
 
  static int file_zip_write(void *ctx, const void *buf, size_t len) {
      int fd = *(int *)ctx;
@@ -3816,7 +3902,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
  static void auto_on_title_closed(const char *closed, const cloud_config_t *cfg) {
      auto_set_result(closed, "Detected title close; waiting %ds for save settle",
                      cfg->auto_backup.settle_seconds);
-     logprintf("[GarlicMgr] Auto: title closed %s, settling %ds\n",
+     logprintf("[PManager] Auto: title closed %s, settling %ds\n",
                closed, cfg->auto_backup.settle_seconds);
      if(garlic_lifecycle_pause((unsigned)cfg->auto_backup.settle_seconds))return;
      pthread_mutex_lock(&g_mtx);
@@ -3828,11 +3914,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      if (snap) snap->sig = sig;
      pthread_mutex_unlock(&g_mtx);
      if (changed) {
-         logprintf("[GarlicMgr] Auto: saves changed for %s, uploading\n", closed);
+         logprintf("[PManager] Auto: saves changed for %s, uploading\n", closed);
          auto_trigger_title(closed, cfg);
      } else {
          auto_set_result(closed, "No save changes detected after close");
-         logprintf("[GarlicMgr] Auto: no save changes for %s\n", closed);
+         logprintf("[PManager] Auto: no save changes for %s\n", closed);
      }
  }
 
@@ -3854,7 +3940,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              scan_saves();
              pthread_mutex_unlock(&g_mtx);
              auto_set_result(NULL, "Console resumed; rescanned saves");
-             logprintf("[GarlicMgr] Auto: console resumed, rescanned saves\n");
+             logprintf("[PManager] Auto: console resumed, rescanned saves\n");
          }
 
          cloud_config_t cfg;
@@ -3868,7 +3954,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
             if (has_running) {
                 auto_save_title_id(running, running, sizeof(running));
                 if (strcmp(app_title, running) != 0)
-                    logprintf("[GarlicMgr] Auto: mapped app %s to save title %s\n", app_title, running);
+                    logprintf("[PManager] Auto: mapped app %s to save title %s\n", app_title, running);
             }
             int watched = has_running && (cloud_title_is_watched(&cfg, running) ||
                                           cloud_title_is_watched(&cfg, app_title));
@@ -3892,7 +3978,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      snprintf(last_running, sizeof(last_running), "%s", running);
                      last_app_id = app_id;
                      auto_set_result(running, "Watching running title %s", running);
-                     logprintf("[GarlicMgr] Auto: watching %s (app 0x%x)\n", running, app_id);
+                     logprintf("[PManager] Auto: watching %s (app 0x%x)\n", running, app_id);
                  }
              } else if (last_running[0] && (!has_running || app_id != last_app_id)) {
                  char closed[32];
@@ -3940,10 +4026,17 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          free(job);
          return NULL;
      }
-     if (!cfg.enabled) {
+     /* A destination chosen by hand works without the automatic-backup switch. */
+     if (!cfg.enabled && !job->target[0]) {
          cloud_set_done(0, "Cloud backup is disabled in config", NULL);
          free(job);
          return NULL;
+     }
+     if (job->target[0]) {
+         cfg.targets.local.enabled = !strcmp(job->target, "local");
+         cfg.targets.usb.enabled = !strcmp(job->target, "usb");
+         cfg.targets.ftp_enabled = !strcmp(job->target, "ftp");
+         cfg.targets.drive_enabled = 0;
      }
      char *iobuf = malloc(BUF_SIZE);
      if (!iobuf) {
@@ -4064,7 +4157,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
         if (cfg.targets.local.enabled) target_total++;
         if (cfg.targets.usb.enabled) target_total++;
-        if (cfg.targets.ftp_enabled) target_total++;
+        if (cfg.targets.ftp_enabled) target_total += cfg.ftp_count;
         if (drive_queue_enabled) target_total++;
         final_target_count = target_total;
 
@@ -4099,7 +4192,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      ok ? "done" : "failed", target_done, target_total);
             cloud_set_step(35 + (target_done * 60 / target_total), step_msg,
                            ok ? target_path : remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
+            notify("PManager: %s", step_msg);
         }
 
         if (stage_path[0] && cfg.targets.usb.enabled) {
@@ -4122,27 +4215,30 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      ok ? "done" : "failed", target_done, target_total);
             cloud_set_step(35 + (target_done * 60 / target_total), step_msg,
                            ok ? target_path : remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
+            notify("PManager: %s", step_msg);
         }
 
-        if (stage_path[0] && cfg.targets.ftp_enabled) {
+        for (int f = 0; stage_path[0] && cfg.targets.ftp_enabled && f < cfg.ftp_count; f++) {
             target_err[0] = 0;
             target_done++;
+            cfg.ftp = cfg.ftps[f];
+            cloud_remote_dir(&cfg, target_title, target_user, remote_dir, sizeof(remote_dir));
+            snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
             int ok = cloud_upload_zip_file(&cfg, remote_dir, remote_name, stage_path,
                                            iobuf, target_err, sizeof(target_err)) == 0;
             if (ok) {
                 success_count++;
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
-                         "%sftp:%s", all_paths[0] ? "; " : "", remote_full);
+                         "%sftp:%s%s", all_paths[0] ? "; " : "", cfg.ftp.host, remote_full);
             } else {
                 fail_count++;
-                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sftp: %s",
-                         err[0] ? "; " : "", target_err);
+                snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sftp %s: %s",
+                         err[0] ? "; " : "", cfg.ftp.host, target_err);
             }
-            snprintf(step_msg, sizeof(step_msg), "FTP backup %s (%d/%d)",
-                     ok ? "done" : "failed", target_done, target_total);
+            snprintf(step_msg, sizeof(step_msg), "FTP backup to %.60s %s (%d/%d)",
+                     cfg.ftp.host, ok ? "done" : "failed", target_done, target_total);
             cloud_set_step(35 + (target_done * 60 / target_total), step_msg, remote_full);
-            notify("Garlic SaveMgr: %s", step_msg);
+            notify("PManager: %s", step_msg);
         }
 
         if (stage_path[0] && drive_queue_enabled) {
@@ -4161,7 +4257,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
             snprintf(step_msg, sizeof(step_msg), "Drive queue %s (%d/%d)",
                      ok ? "done" : "failed", target_done, target_total);
             cloud_set_step(35 + (target_done * 60 / target_total), step_msg, remote_name);
-            notify("Garlic SaveMgr: %s", step_msg);
+            notify("PManager: %s", step_msg);
         }
 
         final_success_count = success_count;
@@ -4170,7 +4266,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
             snprintf(remote_full, sizeof(remote_full), "%d/%d targets complete: %s",
                      success_count, target_total, all_paths);
             if (fail_count > 0)
-                logprintf("[GarlicMgr] Cloud backup partial failures: %s\n", err);
+                logprintf("[PManager] Cloud backup partial failures: %s\n", err);
         } else if (target_total > 0) {
             ret = -1;
             if (!err[0]) snprintf(err, sizeof(err), "All backup targets failed");
@@ -4188,18 +4284,18 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      free(iobuf);
 
      if (ret == 0) {
-         logprintf("[GarlicMgr] Cloud upload complete: %s\n", remote_full);
+         logprintf("[PManager] Cloud upload complete: %s\n", remote_full);
         if (final_target_count > 0)
-            notify("Garlic SaveMgr: backup %d/%d done", final_success_count, final_target_count);
+            notify("PManager: backup %d/%d done", final_success_count, final_target_count);
         else
-            notify("Garlic SaveMgr: cloud backup complete");
+            notify("PManager: cloud backup complete");
          cloud_set_done(1, NULL, remote_full);
      } else {
-         logprintf("[GarlicMgr] Cloud upload failed: %s\n", err);
+         logprintf("[PManager] Cloud upload failed: %s\n", err);
         if (final_target_count > 0)
-            notify("Garlic SaveMgr: backup %d/%d done", final_success_count, final_target_count);
+            notify("PManager: backup %d/%d done", final_success_count, final_target_count);
         else
-            notify("Garlic SaveMgr: cloud backup failed");
+            notify("PManager: cloud backup failed");
          cloud_set_done(0, err[0] ? err : "Cloud upload failed", remote_full);
      }
      free(job);
@@ -4395,7 +4491,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      }
      if (ret < 0) return -1;
      if (prefix_len)
-         logprintf("[GarlicMgr] Flattening uploaded save directory: %s\n",prefix);
+         logprintf("[PManager] Flattening uploaded save directory: %s\n",prefix);
 
      off=0;
      while ((ret=chives_zip_next(data,len,&off,name,sizeof(name),&payload,&size)) > 0) {
@@ -4601,6 +4697,84 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      return 0;
  }
 
+/* ── Home page ─────────────────────────────────────────────────── */
+#define HOME_CONFIG_PATH "/data/garlic/home.json"
+#define HOME_MAX_BYTES   (64 * 1024)
+#define PLDMGR_PORT      8084
+#define PLDMGR_MAX_BYTES (1024 * 1024)
+
+static void home_send_json(int sock, const char *body, size_t len) {
+    char hdr[192];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        "Content-Length: %zu\r\nConnection: close\r\n\r\n", len);
+    if (send_all_fd(sock, hdr, (size_t)n) == 0) send_all_fd(sock, body, len);
+}
+
+static void home_send_config(int sock) {
+    char *json = NULL;
+    if (read_file_limited(HOME_CONFIG_PATH, &json, HOME_MAX_BYTES) < 0 || !json)
+        http_json(sock, "{}");
+    else
+        home_send_json(sock, json, strlen(json));
+    free(json);
+}
+
+static void home_handle_post(int sock, char *iobuf, char *req, int n) {
+    char *body = NULL;
+    size_t len = 0;
+    char err[128] = {0};
+    if (read_request_body(sock, req, n, iobuf, &body, &len, err, sizeof(err)) < 0 || body[0] != '{') {
+        http_json(sock, "{\"error\":\"Invalid home layout\"}");
+        free(body);
+        return;
+    }
+    mkdir("/data", 0777);
+    mkdir("/data/garlic", 0777);
+    int fd = open(HOME_CONFIG_PATH ".tmp", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    int ok = fd >= 0;
+    for (size_t off = 0; ok && off < len; ) {
+        ssize_t wr = write(fd, body + off, len - off);
+        if (wr <= 0) ok = 0;
+        else off += (size_t)wr;
+    }
+    if (fd >= 0 && close(fd) != 0) ok = 0;
+    if (ok && rename(HOME_CONFIG_PATH ".tmp", HOME_CONFIG_PATH) != 0) ok = 0;
+    http_json(sock, ok ? "{\"ok\":true}" : "{\"error\":\"Cannot save home layout\"}");
+    free(body);
+}
+
+/* Reads Payload Manager's list on this console. The browser cannot: Payload
+ * Manager only allows pages served from its own port. Read-only. */
+static void home_send_payloads(int sock) {
+    static const char unavailable[] = "{\"available\":false}";
+    char err[128] = {0};
+    int fd = tcp_connect_host("127.0.0.1", PLDMGR_PORT, err, sizeof(err));
+    if (fd < 0) { http_json(sock, unavailable); return; }
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    const char *rq = "GET /list_payloads HTTP/1.0\r\nHost: 127.0.0.1:8084\r\nConnection: close\r\n\r\n";
+    char *buf = malloc(PLDMGR_MAX_BYTES + 1);
+    size_t got = 0;
+    if (buf && send_all_fd(fd, rq, strlen(rq)) == 0) {
+        while (got < PLDMGR_MAX_BYTES) {
+            ssize_t r = recv(fd, buf + got, PLDMGR_MAX_BYTES - got, 0);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+    }
+    close(fd);
+    char *body = NULL;
+    if (buf && got > 12) {
+        buf[got] = 0;
+        if (!strncmp(buf + 9, "200", 3)) body = strstr(buf, "\r\n\r\n");
+    }
+    /* A truncated or unexpected reply is reported as unavailable by the page. */
+    if (body && body[4] == '{') home_send_json(sock, body + 4, got - (size_t)(body + 4 - buf));
+    else http_json(sock, unavailable);
+    free(buf);
+}
+
  static void cloud_send_settings(int sock) {
      cloud_config_t cfg;
      char err[256] = {0};
@@ -4765,46 +4939,39 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          http_json(sock, json);
          return;
      }
-     if (!cfg.enabled) {
-         http_json(sock, "{\"ok\":false,\"stage\":\"config\",\"error\":\"Cloud backup is disabled\"}");
-         return;
-     }
-     if (!cfg.targets.ftp_enabled) {
-         http_json(sock, "{\"ok\":false,\"stage\":\"config\",\"error\":\"FTP backup target is not enabled\"}");
-         return;
-     }
+     if (!cfg.ftp_count) {
+        http_json(sock, "{\"ok\":false,\"stage\":\"config\",\"error\":\"No FTP server is saved\"}");
+        return;
+    }
 
-     ftp_client_t ftp;
-     if (ftp_connect_login(&ftp, &cfg.ftp, err, sizeof(err)) < 0) {
-         char eesc[512], json[768];
-         json_escape(err, eesc, sizeof(eesc));
-         snprintf(json, sizeof(json),
-             "{\"ok\":false,\"stage\":\"control\",\"host\":\"%s\",\"port\":%d,\"error\":\"%s\"}",
-             cfg.ftp.host, cfg.ftp.port, eesc);
-         http_json(sock, json);
-         return;
-     }
+    for (int i = 0; i < cfg.ftp_count; i++) {
+        const cloud_ftp_config_t *f = &cfg.ftps[i];
+        const char *stage = "control";
+        ftp_client_t ftp;
+        int data = -1;
+        if (ftp_connect_login(&ftp, f, err, sizeof(err)) == 0) {
+            stage = "passive";
+            data = ftp_pasv_connect(&ftp, err, sizeof(err));
+            if (data >= 0) close(data);
+            ftp_close(&ftp);
+        }
+        if (data < 0) {
+            char eesc[512], hesc[512], json[1280];
+            json_escape(err, eesc, sizeof(eesc));
+            json_escape(f->host, hesc, sizeof(hesc));
+            snprintf(json, sizeof(json),
+                "{\"ok\":false,\"stage\":\"%s\",\"host\":\"%s\",\"port\":%d,\"error\":\"%s: %s\"}",
+                stage, hesc, f->port, hesc, eesc);
+            http_json(sock, json);
+            return;
+        }
+    }
 
-     int data = ftp_pasv_connect(&ftp, err, sizeof(err));
-     if (data < 0) {
-         ftp_close(&ftp);
-         char eesc[512], json[768];
-         json_escape(err, eesc, sizeof(eesc));
-         snprintf(json, sizeof(json),
-             "{\"ok\":false,\"stage\":\"passive\",\"host\":\"%s\",\"port\":%d,\"error\":\"%s\"}",
-             cfg.ftp.host, cfg.ftp.port, eesc);
-         http_json(sock, json);
-         return;
-     }
-     close(data);
-     ftp_close(&ftp);
-
-     char json[512];
-     snprintf(json, sizeof(json),
-         "{\"ok\":true,\"host\":\"%s\",\"port\":%d,\"message\":\"FTP control login and passive data port OK\"}",
-         cfg.ftp.host, cfg.ftp.port);
-     http_json(sock, json);
- }
+    char json[256];
+    snprintf(json, sizeof(json),
+        "{\"ok\":true,\"message\":\"Login and passive data port OK on %d FTP server(s)\"}", cfg.ftp_count);
+    http_json(sock, json);
+}
 
  static void cloud_send_auto_status(int sock) {
      auto_state_t st;
@@ -5037,7 +5204,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          char message[512],escaped[1024],json[1280];
          snprintf(message,sizeof(message),"Upload %s failed: errno=%d; received=%zu/%zu written=%zu/%zu",
                   progress.stage,progress.error,progress.received,progress.expected,progress.written,progress.expected);
-         logprintf("[GarlicMgr] %s\n",message);chives_escape(message,escaped,sizeof(escaped));
+         logprintf("[PManager] %s\n",message);chives_escape(message,escaped,sizeof(escaped));
          snprintf(json,sizeof(json),"{\"error\":\"%s\"}",escaped);unlink(path);http_json(sock,json);return -1;
      }
      return 0;
@@ -5197,6 +5364,28 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          return NULL;
      }
 
+     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/home") == 0) {
+         home_send_config(sock);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "POST") == 0 && strcmp(url, "/api/home") == 0) {
+         char *iobuf = malloc(BUF_SIZE);
+         if (iobuf) {
+             home_handle_post(sock, iobuf, req, n);
+             free(iobuf);
+         }
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/pldmgr/payloads") == 0) {
+         home_send_payloads(sock);
+         close(sock);
+         return NULL;
+     }
+
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/settings/cloud") == 0) {
          cloud_send_settings(sock);
          close(sock);
@@ -5316,7 +5505,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      if(!iobuf){garlic_transfer_detach(&g_transfer,job_slot,job_id,sock);close(sock);return NULL;}
      pthread_mutex_lock(&g_mtx);
      if(garlic_lifecycle_stopping())
-         http_json(sock,"{\"error\":\"Garlic SaveMgr is shutting down\"}");
+         http_json(sock,"{\"error\":\"PManager is shutting down\"}");
      else if(tagged==1&&!garlic_transfer_allowed(&g_transfer,job_id))
          http_json(sock,"{\"error\":\"Transfer was cancelled or replaced\"}");
      else if(!tagged&&garlic_transfer_busy(&g_transfer)&&strcmp(url,"/api/log"))
@@ -5463,7 +5652,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock, "{\"error\":\"Delete failed\"}"); return;
          }
          sync();
-         printf("[GarlicMgr] Deleted %s\n", fname);
+         printf("[PManager] Deleted %s\n", fname);
          http_json(sock, "{\"ok\":true}");
          return;
      }
@@ -5588,7 +5777,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          close(fd);
          sync();
          free(dec);
-         printf("[GarlicMgr] Wrote %d bytes to %s\n", dec_len, fname);
+         printf("[PManager] Wrote %d bytes to %s\n", dec_len, fname);
          char json[128];
          snprintf(json, sizeof(json), "{\"ok\":true,\"size\":%d}", dec_len);
          http_json(sock, json);
@@ -5655,7 +5844,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          close(fd);
          sync();
          free(dec);
-         printf("[GarlicMgr] Patched %d bytes at offset %lld in %s\n", (int)written, (long long)patch_off, fname);
+         printf("[PManager] Patched %d bytes at offset %lld in %s\n", (int)written, (long long)patch_off, fname);
          char json[128];
          snprintf(json, sizeof(json), "{\"ok\":true,\"written\":%d}", (int)written);
          http_json(sock, json);
@@ -6143,7 +6332,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          char sfo_path[MAX_PATH_LEN];
          snprintf(sfo_path, sizeof(sfo_path), "%s/sce_sys/param.sfo", g_mount_point);
-         logprintf("[GarlicMgr] Regenerating param.sfo from DB: %s/%s title='%s' aid=%lld uid=%u\n",
+         logprintf("[PManager] Regenerating param.sfo from DB: %s/%s title='%s' aid=%lld uid=%u\n",
                    lookup_tid, lookup_dir,
                    main_title ? main_title : "", (long long)account_id_db, db_user_id);
 
@@ -6427,7 +6616,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
          snprintf(g_ed_image, sizeof(g_ed_image), "%s", g_local_copy[0] ? g_local_copy : g_mounted_path);
          strncpy(g_ed_name, fname, sizeof(g_ed_name) - 1);
-         logprintf("[GarlicMgr] Editor opened: %s (%zu bytes)\n", fname, g_ed_size);
+         logprintf("[PManager] Editor opened: %s (%zu bytes)\n", fname, g_ed_size);
          char json[256];
          snprintf(json, sizeof(json), "{\"ok\":true,\"size\":%zu}", g_ed_size);
          http_json(sock, json);
@@ -6526,7 +6715,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              }
          }
          g_ed_dirty = 0;
-         logprintf("[GarlicMgr] Editor saved: %s (%zu bytes)\n", g_ed_name, g_ed_size);
+         logprintf("[PManager] Editor saved: %s (%zu bytes)\n", g_ed_name, g_ed_size);
          char json[128];
          snprintf(json, sizeof(json), "{\"ok\":true,\"written\":%zu}", written);
          http_json(sock, json);
@@ -6650,6 +6839,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          snprintf(job->title_id, sizeof(job->title_id), "%s", tid);
     request_profile_uid(url, job->user_id, sizeof(job->user_id));
 
+         if (cloud_request_target(url, job->target, sizeof(job->target)) < 0) {
+             free(job);
+             http_json(sock, "{\"error\":\"Unknown backup destination\"}");
+             return;
+         }
          char err[256] = {0};
          if (cloud_start_job(job, err, sizeof(err)) < 0) {
              free(job);
@@ -6719,7 +6913,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create key file\"}"); return; }
          if(receive_web_image(sock,fd,"/data/save_files/_tmp_key.bin",body_start,body_in_buf,clen,iobuf)<0)return;
          size_t received=clen;
-         printf("[GarlicMgr] upload_key: received %zu bytes\n", received);
+         printf("[PManager] upload_key: received %zu bytes\n", received);
          http_json(sock, "{\"ok\":true}");
          return;
      }
@@ -6763,7 +6957,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          if (body_in_buf > clen) body_in_buf = clen;
          if(receive_web_image(sock,fd,tmp,body_start,body_in_buf,clen,iobuf)<0)return;
          size_t received=clen;
-         printf("[GarlicMgr] decrypt_upload: received %zu bytes (ps4=%d)\n", received, is_ps4_dec);
+         printf("[PManager] decrypt_upload: received %zu bytes (ps4=%d)\n", received, is_ps4_dec);
 
          /* For PS4, rename uploaded key to match the expected .bin path */
          if (is_ps4_dec)
@@ -6831,7 +7025,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              received += r;
          }
          close(fd);
-         printf("[GarlicMgr] import_encrypted: received %zu bytes (ps4=%d)\n", received, is_ps4_imp);
+         printf("[PManager] import_encrypted: received %zu bytes (ps4=%d)\n", received, is_ps4_imp);
 
          /* For PS4, rename uploaded key to match */
          if (is_ps4_imp)
@@ -6870,7 +7064,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
          if (sfo_ret == -2) {
              /* Zeroed SFO — keep mounted, let UI handle via doImportFinish */
-             printf("[GarlicMgr] import_encrypted: zeroed param.sfo, passing to UI\n");
+             printf("[PManager] import_encrypted: zeroed param.sfo, passing to UI\n");
              char json[128];
              snprintf(json, sizeof(json),
                       "{\"ok\":true,\"sfo_zeroed\":true,\"title_id\":\"\",\"dir_name\":\"\","
@@ -6889,7 +7083,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          /* Detect PS4 vs PS5 from SFO FORMAT field: "obs"=PS4, "ppr"=PS5 */
          g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
-         printf("[GarlicMgr] import_encrypted: FORMAT=%s -> %s\n",
+         printf("[PManager] import_encrypted: FORMAT=%s -> %s\n",
                 sfo.format, g_enc_ps4 ? "PS4" : "PS5");
 
          /* Get user's account_id for comparison */
@@ -6919,7 +7113,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          struct stat ex_st;
          int exists = (stat(exist_path, &ex_st) == 0) ? 1 : 0;
 
-         logprintf("[GarlicMgr] import_encrypted: title=%s dir=%s save_aid=%llx user_aid=%llx match=%d exists=%d\n",
+         logprintf("[PManager] import_encrypted: title=%s dir=%s save_aid=%llx user_aid=%llx match=%d exists=%d\n",
                 sfo.title_id, sfo.dir_name,
                 (unsigned long long)sfo.account_id, (unsigned long long)user_aid, match, exists);
 
@@ -6957,7 +7151,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (r <= 0) break;
              received += r;
          }
-         printf("[GarlicMgr] encrypt_upload: received %zu bytes zip\n", received);
+         printf("[PManager] encrypt_upload: received %zu bytes zip\n", received);
          chives_geometry_t original;
          int preserve_geometry = chives_zip_geometry(tar_data,received,&original);
          if (received != clen || preserve_geometry < 0 || (preserve_geometry && original.is_ps4)) {
@@ -7011,14 +7205,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock,json); return;
          }
          if (ret < 0) {
-             printf("[GarlicMgr] UfsAllocate failed (0x%x), using ftruncate\n", ret);
+             printf("[PManager] UfsAllocate failed (0x%x), using ftruncate\n", ret);
              if (ftruncate(imgfd, img_size) < 0) {
                  close(imgfd); free(tar_data); unlink(tmp);
                  http_json(sock, "{\"error\":\"Cannot allocate image\"}"); return;
              }
          }
          close(imgfd);
-         printf("[GarlicMgr] Created image file %llu bytes\n", (unsigned long long)img_size);
+         printf("[PManager] Created image file %llu bytes\n", (unsigned long long)img_size);
 
          /* Step 2: Format PPR and initialize its metadata region. */
          CreateOpt copt;
@@ -7031,7 +7225,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock, "{\"error\":\"PprCreate not available\"}"); return;
          }
          ret = chives_ppr_create(&copt, tmp, img_size, preserve_geometry ? &original : NULL, native_allocation);
-         printf("[GarlicMgr] PprCreate returned 0x%x\n", ret);
+         printf("[PManager] PprCreate returned 0x%x\n", ret);
          if (ret < 0) {
              free(tar_data); unlink(tmp);
              char json[128];
@@ -7042,7 +7236,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              free(tar_data); unlink(tmp);
              http_json(sock,"{\"error\":\"Formatter geometry mismatch\"}"); return;
          }
-         printf("[GarlicMgr] Formatted PFS image OK\n");
+         printf("[PManager] Formatted PFS image OK\n");
 
  cow_image_ready:
 
@@ -7069,7 +7263,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          snprintf(g_mounted_path, sizeof(g_mounted_path), "%s", tmp);
          g_local_copy[0] = 0;
          g_mounted = 1;
-         printf("[GarlicMgr] Mounted new PFS (handle=%d)\n", ret);
+         printf("[PManager] Mounted new PFS (handle=%d)\n", ret);
 
          /* Step 4: Extract zip into mounted PFS */
          int files = extract_zip(g_mount_point, tar_data, received);
@@ -7081,7 +7275,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock,"{\"error\":\"Failed to copy ZIP files into the save image\"}"); return;
          }
          sync();
-         printf("[GarlicMgr] Extracted %d files for encrypt\n", files);
+         printf("[PManager] Extracted %d files for encrypt\n", files);
 
          /* A decrypted save downloaded from a PS5 console carries the real
           * param.sfo (recovered from the PS5PARAM blob).  Make sure it lands at
@@ -7108,7 +7302,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      }
                  }
              } else {
-                 logprintf("[GarlicMgr] encrypt_upload: no real param.sfo in upload; leaving PFS copy as-is\n");
+                 logprintf("[PManager] encrypt_upload: no real param.sfo in upload; leaving PFS copy as-is\n");
              }
          }
 
@@ -7181,9 +7375,9 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              }
              if (sn <= 0) {
                  if (preserve_geometry && original.has_fs_ext && !original.fs_ext) {
-                     logprintf("[GarlicMgr] Physical container has no param.sfo; preserving its original layout\n");
+                     logprintf("[PManager] Physical container has no param.sfo; preserving its original layout\n");
                  } else {
-                     logprintf("[GarlicMgr] final SFO read failed: path=%s result=%d\n", root_sfo, sn);
+                     logprintf("[PManager] final SFO read failed: path=%s result=%d\n", root_sfo, sn);
                      http_json(sock, "{\"error\":\"Cannot read complete final PS5 param.sfo; output was not published or installed\"}"); return;
                  }
              } else enc_blob_sfo_len = (uint32_t)sn;
@@ -7199,7 +7393,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (wr < 0) {
                  http_ps5param_failure(sock); return;
              } else
-                 logprintf("[GarlicMgr] PS5PARAM: finalized real param.sfo (%u B)\n",
+                 logprintf("[PManager] PS5PARAM: finalized real param.sfo (%u B)\n",
                            enc_blob_sfo_len);
          }
 
@@ -7418,7 +7612,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  snprintf(error_text+error_len,sizeof(error_text)-error_len,
                           "; no matching new PFS kernel record");
              }
-             logprintf("[GarlicMgr] %s: %s\n",fname,error_text);
+             logprintf("[PManager] %s: %s\n",fname,error_text);
              chives_escape(error_text,escaped,sizeof(escaped));
              snprintf(json,sizeof(json),"{\"error\":\"%s\",\"stage\":\"%s\",\"errno\":%d,"
                  "\"expected\":%zu,\"received\":%zu,\"written\":%zu,\"file_size\":%lld,"
@@ -7438,9 +7632,9 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
          free(log_before.bytes);
          if (!progress.sync_warning) sync();
-         else logprintf("[GarlicMgr] %s: fsync errno=%d; sync + length/CRC readback passed\n",
+         else logprintf("[PManager] %s: fsync errno=%d; sync + length/CRC readback passed\n",
                         fname,progress.sync_warning);
-         logprintf("[GarlicMgr] %s: buffered upload complete, bytes=%zu writes=%zu block=%u\n",
+         logprintf("[PManager] %s: buffered upload complete, bytes=%zu writes=%zu block=%u\n",
                    fname,progress.written,progress.write_calls,GARLIC_UPLOAD_BLOCK);
 
          char json[1280], escaped_name[1024];
@@ -7547,11 +7741,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          img_size = ((img_size + 32767) / 32768) * 32768;
          if (preserve_geometry) {
              img_size = original.block_count * (uint64_t)original.block_size_bytes;
-             logprintf("[GarlicMgr] Restoring PFS: blocks=%llu blockSize=%u logical=%llu physical_original=%llu\n",
+             logprintf("[PManager] Restoring PFS: blocks=%llu blockSize=%u logical=%llu physical_original=%llu\n",
                  (unsigned long long)original.block_count,original.block_size_bytes,
                  (unsigned long long)img_size,(unsigned long long)original.original_image_size_bytes);
          } else {
-             logprintf("[GarlicMgr] No chives.json: using estimated image size; SFO blocks do not describe PFS geometry\n");
+             logprintf("[PManager] No chives.json: using estimated image size; SFO blocks do not describe PFS geometry\n");
          }
          if (img_size > CHIVES_MAX_IMAGE) {
              http_json(sock,"{\"error\":\"Requested image exceeds supported size\"}"); return;
@@ -7591,7 +7785,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  http_json(sock, "{\"error\":\"Cannot generate sealed key\"}"); return;
              }
              memcpy(g_sealed_key, kbuf, 96);
-             printf("[GarlicMgr] create_pfs: PS4 sealed key generated (keyset=%d)\n",
+             printf("[PManager] create_pfs: PS4 sealed key generated (keyset=%d)\n",
                     (kbuf[9] << 8) | kbuf[8]);
 
              /* Decrypt sealed key via pfsmgr */
@@ -7610,7 +7804,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              }
              memcpy(ckey, kbuf + 0x60, 0x20);
              free(kbuf);
-             printf("[GarlicMgr] create_pfs: PS4 sealed key decrypted OK\n");
+             printf("[PManager] create_pfs: PS4 sealed key decrypted OK\n");
          }
 
          int imgfd = open(tmp, O_CREAT | O_TRUNC | O_RDWR, 0777);
@@ -7626,14 +7820,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock,json); return;
          }
          if (ret < 0) {
-             printf("[GarlicMgr] UfsAllocate failed (0x%x), using ftruncate\n", ret);
+             printf("[PManager] UfsAllocate failed (0x%x), using ftruncate\n", ret);
              if (ftruncate(imgfd, img_size) < 0) {
                  close(imgfd); unlink(tmp);
                  http_json(sock, "{\"error\":\"Cannot allocate image\"}"); return;
              }
          }
          close(imgfd);
-         printf("[GarlicMgr] create_pfs: image %llu bytes\n", (unsigned long long)img_size);
+         printf("[PManager] create_pfs: image %llu bytes\n", (unsigned long long)img_size);
 
          CreateOpt copt;
          memset(&copt, 0, sizeof(copt));
@@ -7665,7 +7859,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          if (!is_ps4 && !preserve_geometry && garlic_creation_record_current(tmp) < 0) {
             http_json(sock, "{\"error\":\"Cannot record fresh image geometry\"}"); return;
         }
-        printf("[GarlicMgr] create_pfs: formatted OK (%s)\n", is_ps4 ? "PS4" : "PS5");
+        printf("[PManager] create_pfs: formatted OK (%s)\n", is_ps4 ? "PS4" : "PS5");
 
          snprintf(g_mount_point, sizeof(g_mount_point), "/data/mount_sd");
          mkdir(g_mount_point, 0777);
@@ -7690,7 +7884,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          snprintf(g_mounted_path, sizeof(g_mounted_path), "%s", tmp);
          g_local_copy[0] = 0;
          g_mounted = 1;
-         printf("[GarlicMgr] create_pfs: mounted at %s\n", g_mount_point);
+         printf("[PManager] create_pfs: mounted at %s\n", g_mount_point);
 
          if (is_ps4) {
             http_json(sock, "{\"ok\":true}");
@@ -7747,7 +7941,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          /* Delete all contents */
          delete_recursive(g_mount_point);
          sync();
-         printf("[GarlicMgr] mount_copy: cleared contents\n");
+         printf("[PManager] mount_copy: cleared contents\n");
 
          /* Return empty file list */
          char json[1024];
@@ -7791,8 +7985,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              }
              if (!changes) {
                  logprintf(uid_ptr
-                     ? "[GarlicMgr] Encrypt: Account ID and local user ownership already match; no ownership changes needed\n"
-                     : "[GarlicMgr] Encrypt: Account ID already matches; active local user unavailable, local ownership left unchanged\n");
+                     ? "[PManager] Encrypt: Account ID and local user ownership already match; no ownership changes needed\n"
+                     : "[PManager] Encrypt: Account ID already matches; active local user unavailable, local ownership left unchanged\n");
              } else {
                  int owner_ret = g_enc_ps4 ? (have_local_uid ? patch_local_sfo_owner(sfo_path,new_aid,
                      (uint32_t)local_uid,1) : -1) : patch_sfo_account(sfo_path,new_aid,uid_ptr);
@@ -7800,8 +7994,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      http_json(sock,"{\"error\":\"Cannot restore ownership. PS4 requires a fresh local save for the same game and slot under the target user.\"}"); return;
                  }
                  logprintf(changes == 2
-                     ? "[GarlicMgr] Encrypt: Account ID already matches; local user ownership updated and verified\n"
-                     : "[GarlicMgr] Encrypt: target Account ID applied and verified\n");
+                     ? "[PManager] Encrypt: Account ID already matches; local user ownership updated and verified\n"
+                     : "[PManager] Encrypt: target Account ID applied and verified\n");
              }
          }
 
@@ -7835,7 +8029,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (bfd >= 0) {
                  write(bfd, g_sealed_key, 96);
                  close(bfd);
-                 printf("[GarlicMgr] download_new: wrote .bin sealed key\n");
+                 printf("[PManager] download_new: wrote .bin sealed key\n");
              }
          }
 
@@ -7969,7 +8163,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              received += r;
          }
          close(fd);
-         printf("[GarlicMgr] resign: received %zu bytes (ps4=%d)\n", received, is_ps4);
+         printf("[PManager] resign: received %zu bytes (ps4=%d)\n", received, is_ps4);
 
          /* For PS4: rename uploaded .bin key to match image name */
          if (is_ps4) {
@@ -8031,7 +8225,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (have_uid) {
                  resign_uid = uid;
                  resign_uid_ptr = &resign_uid;
-                 printf("[GarlicMgr] resign: patched user_id to 0x%x\n", uid);
+                 printf("[PManager] resign: patched user_id to 0x%x\n", uid);
              }
          }
          int owner_ret = is_ps4 ? (resign_uid_ptr ?
@@ -8042,7 +8236,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (is_ps4) unlink("/data/save_files/_tmp_resign.bin");
              http_json(sock, "{\"error\":\"Cannot restore ownership. PS4 requires a fresh local save for the same game and slot under the target user.\"}"); return;
          }
-         printf("[GarlicMgr] resign: patched account ID to %s (%s)\n", aid_hex, is_ps4 ? "PS4" : "PS5");
+         printf("[PManager] resign: patched account ID to %s (%s)\n", aid_hex, is_ps4 ? "PS4" : "PS5");
 
          /* PS5: capture the patched SFO for the header blob before unmount. */
          uint8_t resign_sfo[0x8000];
@@ -8065,7 +8259,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (wr < 0) {
                  http_ps5param_failure(sock); return;
              } else
-                 logprintf("[GarlicMgr] PS5PARAM: finalized resigned param.sfo (%u B)\n",
+                 logprintf("[PManager] PS5PARAM: finalized resigned param.sfo (%u B)\n",
                            resign_sfo_len);
          }
 
@@ -8158,7 +8352,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              int sfo_ret2 = parse_sfo(sfo_path, &sfo);
              if (sfo_ret2 == -2) {
                  /* Zeroed SFO — regenerate from DB */
-                 printf("[GarlicMgr] import_usb: zeroed param.sfo (encrypted), regenerating\n");
+                 printf("[PManager] import_usb: zeroed param.sfo (encrypted), regenerating\n");
                  char uid_hex_tmp[16] = {0};
                  char *uidp_tmp = strstr(url, "uid=");
                  if (uidp_tmp) { strncpy(uid_hex_tmp, uidp_tmp + 4, sizeof(uid_hex_tmp) - 1);
@@ -8223,7 +8417,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
              /* Detect PS4/PS5 from FORMAT */
              g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
-             printf("[GarlicMgr] import_usb: encrypted %s/%s FORMAT=%s %s\n",
+             printf("[PManager] import_usb: encrypted %s/%s FORMAT=%s %s\n",
                     sfo.title_id, sfo.dir_name, sfo.format, g_enc_ps4 ? "PS4" : "PS5");
 
              /* Get user info */
@@ -8247,8 +8441,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              uint64_t local_aid = 0;
              int owner_result = patch_import_sfo_owner(sfo_path, sfo.account_id, uid_hex, uid, g_enc_ps4, &local_aid);
              const char *owner_warning = import_owner_warning(owner_result);
-             if (owner_warning[0]) logprintf("[GarlicMgr] WARNING: %s\n", owner_warning);
-             printf("[GarlicMgr] import: resigned aid=%016llX uid=0x%x\n",
+             if (owner_warning[0]) logprintf("[PManager] WARNING: %s\n", owner_warning);
+             printf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
                     (unsigned long long)local_aid, uid);
 
              /* Copy icon before unmount */
@@ -8289,7 +8483,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  if (wr < 0) {
                      http_ps5param_failure(sock); return;
                  } else
-                     logprintf("[GarlicMgr] PS5PARAM: finalized imported param.sfo (%u B)\n",
+                     logprintf("[PManager] PS5PARAM: finalized imported param.sfo (%u B)\n",
                                usb_sfo_len);
              }
 
@@ -8405,8 +8599,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                          (long long)(int64_t)aid_val, uid, sfo.title_id,(unsigned long long)import_usage.system_blocks);
                  }
                  ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
-                 if (ret != SQLITE_OK) { printf("[GarlicMgr] import_usb: DB error: %s\n", err_msg); sqlite3_free(err_msg); }
-                 else printf("[GarlicMgr] import_usb: DB %s OK\n", db_exists ? "updated" : "inserted");
+                 if (ret != SQLITE_OK) { printf("[PManager] import_usb: DB error: %s\n", err_msg); sqlite3_free(err_msg); }
+                 else printf("[PManager] import_usb: DB %s OK\n", db_exists ? "updated" : "inserted");
                  sqlite3_close(db);
              }
 
@@ -8425,7 +8619,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          int sfo_ret = parse_sfo(sfo_path, &sfo);
          if (sfo_ret == -2) {
              /* Zeroed param.sfo — regenerate from DB + save entry */
-             printf("[GarlicMgr] import_usb: zeroed param.sfo, regenerating from DB\n");
+             printf("[PManager] import_usb: zeroed param.sfo, regenerating from DB\n");
 
              /* Get uid for DB lookup */
              char uid_hex_tmp[16] = {0};
@@ -8489,7 +8683,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                           db_uid, db_gtid[0] ? db_gtid : NULL,
                           db_is_ps4 || s->is_ps4,
                           g_params_hmac_valid ? g_params_hmac : NULL);
-             printf("[GarlicMgr] import_usb: regenerated param.sfo for %s/%s\n",
+             printf("[PManager] import_usb: regenerated param.sfo for %s/%s\n",
                     s->title_id, lookup_dir);
 
              /* Re-parse the generated SFO */
@@ -8502,7 +8696,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          /* Detect PS4/PS5 from FORMAT */
          int is_ps4 = sfo_is_ps4(&sfo, 0);
          g_enc_ps4 = is_ps4;
-         printf("[GarlicMgr] import_usb: %s/%s FORMAT=%s %s\n",
+         printf("[PManager] import_usb: %s/%s FORMAT=%s %s\n",
                 sfo.title_id, sfo.dir_name, sfo.format, is_ps4 ? "PS4" : "PS5");
 
          /* Get user info */
@@ -8613,7 +8807,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  http_json(sock, "{\"error\":\"Cannot generate sealed key\"}"); return;
              }
              memcpy(g_sealed_key, kbuf, 96);
-             printf("[GarlicMgr] import_usb: PS4 sealed key generated\n");
+             printf("[PManager] import_usb: PS4 sealed key generated\n");
 
              /* Decrypt sealed key */
              memset(kbuf, 0, 0x100);
@@ -8661,7 +8855,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              unlink(tmp);
              http_json(sock,"{\"error\":\"Formatter geometry mismatch\"}"); return;
          }
-         printf("[GarlicMgr] import_usb: PFS formatted (%s)\n", is_ps4 ? "PS4" : "PS5");
+         printf("[PManager] import_usb: PFS formatted (%s)\n", is_ps4 ? "PS4" : "PS5");
 
          /* Mount PFS */
          snprintf(g_mount_point, sizeof(g_mount_point), "/data/mount_sd");
@@ -8694,7 +8888,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              http_json(sock,"{\"error\":\"Failed to copy USB files into image capacity\"}"); return;
          }
          sync();
-         printf("[GarlicMgr] import_usb: copied files into PFS\n");
+         printf("[PManager] import_usb: copied files into PFS\n");
 
          /* Resign param.sfo */
          uint64_t local_aid = 0;
@@ -8702,8 +8896,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          snprintf(pfs_sfo, sizeof(pfs_sfo), "%s/sce_sys/param.sfo", g_mount_point);
          int owner_result = patch_import_sfo_owner(pfs_sfo, sfo.account_id, uid_hex, uid, is_ps4, &local_aid);
          const char *owner_warning = import_owner_warning(owner_result);
-         if (owner_warning[0]) logprintf("[GarlicMgr] WARNING: %s\n", owner_warning);
-         printf("[GarlicMgr] import: resigned aid=%016llX uid=0x%x\n",
+         if (owner_warning[0]) logprintf("[PManager] WARNING: %s\n", owner_warning);
+         printf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
                 (unsigned long long)local_aid, uid);
 
          /* Copy icon before unmount */
@@ -8746,7 +8940,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (wr < 0) {
                  http_ps5param_failure(sock); return;
              } else
-                 logprintf("[GarlicMgr] PS5PARAM: finalized imported param.sfo (%u B)\n",
+                 logprintf("[PManager] PS5PARAM: finalized imported param.sfo (%u B)\n",
                            usbimp_sfo_len);
          }
 
@@ -8780,7 +8974,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (bfd >= 0) {
                  write(bfd, g_sealed_key, 96);
                  close(bfd);
-                 printf("[GarlicMgr] import_usb: wrote PS4 .bin key -> %s\n", bin_dst);
+                 printf("[PManager] import_usb: wrote PS4 .bin key -> %s\n", bin_dst);
              }
          }
 
@@ -8874,10 +9068,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              }
              ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
              if (ret != SQLITE_OK) {
-                 printf("[GarlicMgr] import_usb: DB error: %s\n", err_msg);
+                 printf("[PManager] import_usb: DB error: %s\n", err_msg);
                  sqlite3_free(err_msg);
              } else {
-                 printf("[GarlicMgr] import_usb: DB %s OK\n", db_exists ? "updated" : "inserted");
+                 printf("[PManager] import_usb: DB %s OK\n", db_exists ? "updated" : "inserted");
              }
              sqlite3_close(db);
          }
@@ -8992,7 +9186,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          }
          /* Detect PS4 vs PS5 from SFO FORMAT field: "obs"=PS4, "ppr"=PS5 */
          g_enc_ps4 = sfo_is_ps4(&sfo, g_enc_ps4);
-         printf("[GarlicMgr] import: title_id=%s dir=%s title=%s blocks=%llu FORMAT=%s %s\n",
+         printf("[PManager] import: title_id=%s dir=%s title=%s blocks=%llu FORMAT=%s %s\n",
                 sfo.title_id, sfo.dir_name, sfo.main_title, (unsigned long long)sfo.blocks,
                 sfo.format, g_enc_ps4 ? "(PS4)" : "(PS5)");
 
@@ -9009,7 +9203,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  return;
              }
              if (packed > 0)
-                 logprintf("[GarlicMgr] GTA6 second layer packed for %s (%d files)\n",
+                 logprintf("[PManager] GTA6 second layer packed for %s (%d files)\n",
                            sfo.title_id, packed);
          }
 
@@ -9035,8 +9229,8 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          uint64_t local_aid = 0;
          int owner_result = patch_import_sfo_owner(sfo_path, sfo.account_id, uid_hex, uid, g_enc_ps4, &local_aid);
          const char *owner_warning = import_owner_warning(owner_result);
-         if (owner_warning[0]) logprintf("[GarlicMgr] WARNING: %s\n", owner_warning);
-         printf("[GarlicMgr] import: resigned aid=%016llX uid=0x%x\n",
+         if (owner_warning[0]) logprintf("[PManager] WARNING: %s\n", owner_warning);
+         printf("[PManager] import: resigned aid=%016llX uid=0x%x\n",
                 (unsigned long long)local_aid, uid);
 
          /* Copy icon before unmount */
@@ -9108,7 +9302,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              if (wr < 0) {
                  http_ps5param_failure(sock); return;
              } else
-                 logprintf("[GarlicMgr] PS5PARAM: finalized imported param.sfo (%u B)\n",
+                 logprintf("[PManager] PS5PARAM: finalized imported param.sfo (%u B)\n",
                            imp_sfo_len);
          }
 
@@ -9132,7 +9326,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          /* Copy encrypted image to final location */
          int from_usb = (strncmp(tmp_path, "/mnt/usb", 8) == 0);
-         printf("[GarlicMgr] import: copying %s -> %s\n", tmp_path, sd_dst);
+         printf("[PManager] import: copying %s -> %s\n", tmp_path, sd_dst);
          if (copy_file(tmp_path, sd_dst) < 0) {
              if (!from_usb) unlink(tmp_path);
              if (icon_tmp[0]) unlink(icon_tmp);
@@ -9151,9 +9345,9 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
              if (copy_file(bin_src, bin_dst) == 0) {
                  chmod(bin_dst, 0644);
-                 printf("[GarlicMgr] import: PS4 .bin key -> %s\n", bin_dst);
+                 printf("[PManager] import: PS4 .bin key -> %s\n", bin_dst);
              } else {
-                 logprintf("[GarlicMgr] import: failed to copy .bin key %s -> %s (errno=%d)\n", bin_src, bin_dst, errno);
+                 logprintf("[PManager] import: failed to copy .bin key %s -> %s (errno=%d)\n", bin_src, bin_dst, errno);
                  if (icon_tmp[0]) unlink(icon_tmp);
                  http_json(sock, "{\"error\":\"PS4 save image copied but companion key installation failed. Import is incomplete; re-import the save.\"}");
                  return;
@@ -9171,7 +9365,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              recursive_mkdir(icon_dir);
              copy_file(icon_tmp, icon_dst);
              unlink(icon_tmp);
-             printf("[GarlicMgr] import: icon -> %s\n", icon_dst);
+             printf("[PManager] import: icon -> %s\n", icon_dst);
          }
 
          /* Update savedata.db — PS4: savedata/, PS5: savedata_prospero/ */
@@ -9192,7 +9386,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          sqlite3 *db = NULL;
          int ret = sqlite3_open(db_path, &db);
          if (ret != SQLITE_OK) {
-             printf("[GarlicMgr] import: cannot open savedata.db: %s\n", sqlite3_errmsg(db));
+             printf("[PManager] import: cannot open savedata.db: %s\n", sqlite3_errmsg(db));
              if (db) sqlite3_close(db);
              /* Save is already copied, just DB update failed */
              char json[1024];
@@ -9300,10 +9494,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
          if (ret != SQLITE_OK) {
-             printf("[GarlicMgr] import: DB error: %s\n", err_msg);
+             printf("[PManager] import: DB error: %s\n", err_msg);
              sqlite3_free(err_msg);
          } else {
-             printf("[GarlicMgr] import: DB %s OK\n", exists ? "updated" : "inserted");
+             printf("[PManager] import: DB %s OK\n", exists ? "updated" : "inserted");
          }
          sqlite3_close(db);
 
@@ -9569,7 +9763,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                      for (uint32_t b = 0; b < de->size && b < 256; b++)
                          if (de->data[b]) { zeroed = 0; break; }
                      if (zeroed) {
-                         logprintf("[GarlicMgr] Fixing zeroed param.sfo for %s/%s\n", tid, sname);
+                         logprintf("[PManager] Fixing zeroed param.sfo for %s/%s\n", tid, sname);
                          /* Query savedata DB for full metadata */
                          const char *sd = g_saves[idx].is_ps4 ? "savedata" : "savedata_prospero";
                          char db_path[MAX_PATH_LEN];
@@ -9714,7 +9908,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
          /* Delete the save file */
          unlink(s->path);
-         printf("[GarlicMgr] delete_save: %s\n", s->path);
+         printf("[PManager] delete_save: %s\n", s->path);
 
          /* Delete .bin companion for PS4 */
          if (s->is_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0) {
@@ -9745,10 +9939,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  char *err_msg = NULL;
                  int ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
                  if (ret != SQLITE_OK) {
-                     printf("[GarlicMgr] delete_save DB error: %s\n", err_msg);
+                     printf("[PManager] delete_save DB error: %s\n", err_msg);
                      sqlite3_free(err_msg);
                  } else {
-                     printf("[GarlicMgr] delete_save: removed %s/%s from %s DB\n",
+                     printf("[PManager] delete_save: removed %s/%s from %s DB\n",
                             s->title_id, dir_name, sd);
                  }
                  sqlite3_close(db);
@@ -9808,7 +10002,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 
              /* Delete the save file */
              unlink(g_saves[i].path);
-             printf("[GarlicMgr] delete: %s\n", g_saves[i].path);
+             printf("[PManager] delete: %s\n", g_saves[i].path);
 
              /* Delete .bin companion for PS4 */
              if (g_saves[i].is_ps4 && strncmp(g_saves[i].save_name, "sdimg_", 6) == 0) {
@@ -9857,10 +10051,10 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
                  char *err_msg = NULL;
                  int ret = sqlite3_exec(db, sql, NULL, 0, &err_msg);
                  if (ret != SQLITE_OK) {
-                     printf("[GarlicMgr] delete DB error: %s\n", err_msg);
+                     printf("[PManager] delete DB error: %s\n", err_msg);
                      sqlite3_free(err_msg);
                  } else {
-                     printf("[GarlicMgr] delete: removed %s from %s DB\n", tid, sd);
+                     printf("[PManager] delete: removed %s from %s DB\n", tid, sd);
                  }
                  sqlite3_close(db);
              }
@@ -10070,18 +10264,23 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      }
      int fd = server_open_listener();
      if (fd < 0) {
-         logprintf("[GarlicMgr] listener recovery failed (%s): %s\n",
+         logprintf("[PManager] listener recovery failed (%s): %s\n",
                    reason, strerror(errno));
          return;
      }
      g_srvfd = fd;
-     logprintf("[GarlicMgr] listener recovered (%s) on port %d\n", reason, PORT);
+     logprintf("[PManager] listener recovered (%s) on port %d\n", reason, PORT);
  }
 
  /* CMP polling-safe lifecycle handover: CMP/lifecycle.c. */
 
 /* ── Main ───────────────────────────────────────────────────────── */
+ int sceKernelSetProcessName(const char *name);
+
  int main(void) {
+     /* Payload Manager recognizes a running payload by its file name. */
+     if (sceKernelSetProcessName("pmanager.elf") != 0)
+         logprintf("[PManager] Could not set the process name\n");
      /* Keep job IDs distinct across normal payload restarts as well. */
      struct timespec transfer_seed;
      if(clock_gettime(CLOCK_MONOTONIC,&transfer_seed)==0)
@@ -10102,11 +10301,11 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      signal(SIGCONT, handle_sigcont);
      char instance_error[256];
      if(garlic_lifecycle_start("/data/garlic-savemgr.instance.lock",PORT,INSTANCE_HANDOVER_WAIT_MS,instance_error,sizeof(instance_error))<0){
-         notify("Garlic SaveMgr: %s",instance_error);return 1;
+         notify("PManager: %s",instance_error);return 1;
      }
      g_srvfd=server_open_listener();
      if(g_srvfd<0){
-         notify("Garlic SaveMgr: port 8082 occupied. Stop the older/other server with Kill GarlicMgr first.");
+         notify("PManager: port 8082 occupied. Stop the older/other server with Stop PManager first.");
          garlic_lifecycle_release_instance();return 1;
      }
      init_crc();
@@ -10116,7 +10315,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      void *vsh = dlopen("libSceFsInternalForVsh.sprx", RTLD_LAZY);
      if (vsh) {
          g_pprCreate = (PprCreateFn)dlsym(vsh, "sceFsCreatePprPfsSaveDataImage");
-         printf("[GarlicMgr] PprCreate: %s\n", g_pprCreate ? "available" : "not found");
+         printf("[PManager] PprCreate: %s\n", g_pprCreate ? "available" : "not found");
      }
 
      /* Force unmount any stale mounts from previous runs */
@@ -10136,17 +10335,17 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
      SceKernelOpenPsId g_open_psid;
      memset(&g_open_psid, 0, sizeof(g_open_psid));
      if (sceKernelGetOpenPsId(&g_open_psid) == 0) {
-         printf("[GarlicMgr] OpenPsId: ");
+         printf("[PManager] OpenPsId: ");
          for (int i = 0; i < 16; i++) printf("%02x", g_open_psid.id[i]);
          printf("\n");
      }
 
-     printf("=== Garlic SaveMgr for PS5 by earthonion ===\n");
+     printf("=== PManager for PS5 by earthonion ===\n");
      if (net_init_once() == 0)
-         printf("[GarlicMgr] sceNetInit OK (outbound FTP enabled)\n");
+         printf("[PManager] sceNetInit OK (outbound FTP enabled)\n");
      else
-         printf("[GarlicMgr] sceNetInit failed; cloud FTP uploads may not work\n");
-     notify("Garlic SaveMgr: port %d", PORT);
+         printf("[PManager] sceNetInit failed; cloud FTP uploads may not work\n");
+     notify("PManager v" PM_VERSION ": port %d", PORT);
      start_auto_watcher();
 
      printf("Listening on port %d\n", PORT);
@@ -10157,16 +10356,16 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          if(garlic_lifecycle_stopping())g_resume_signal=0;
          if (g_resume_signal) {
              g_resume_signal = 0;
-             logprintf("[GarlicMgr] resume signal (SIGCONT)\n");
+             logprintf("[PManager] resume signal (SIGCONT)\n");
              if (g_srvfd >= 0) { close(g_srvfd); g_srvfd = -1; }
              usleep(1000000);
              server_recover("SIGCONT");
              g_resume_pending = 1;
              last_mono = mono_ms();
              if (g_srvfd >= 0)
-                 notify("Garlic SaveMgr: resumed\nPort: %d", PORT);
+                 notify("PManager: resumed\nPort: %d", PORT);
              else
-                 notify("Garlic SaveMgr: resume recovery failed");
+                 notify("PManager: resume recovery failed");
              continue;
          }
 
@@ -10190,7 +10389,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          /* A large monotonic jump means the process was suspended (rest mode).
           * Recover the listener and tell the auto watcher to rescan. */
          if (!garlic_lifecycle_stopping() && last_mono && now > last_mono + 30000) {
-             logprintf("[GarlicMgr] resume detected (%llu ms gap)\n",
+             logprintf("[PManager] resume detected (%llu ms gap)\n",
                        (unsigned long long)(now - last_mono));
              if (g_srvfd >= 0) { close(g_srvfd); g_srvfd = -1; }
              usleep(1000000);
@@ -10198,14 +10397,14 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
              g_resume_pending = 1;
              last_mono = now;
              if (g_srvfd >= 0)
-                 notify("Garlic SaveMgr: resumed\nPort: %d", PORT);
+                 notify("PManager: resumed\nPort: %d", PORT);
              continue;
          }
          last_mono = now;
 
          if (sel < 0) {
              if (select_error == EINTR) continue;
-             logprintf("[GarlicMgr] select failed: %s; recreating listener\n", strerror(select_error));
+             logprintf("[PManager] select failed: %s; recreating listener\n", strerror(select_error));
              server_recover("select");
              sleep(1);
              continue;
@@ -10217,7 +10416,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
          int conn = accept(g_srvfd, (struct sockaddr*)&client, &clen);
          if (conn < 0) {
              if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-             logprintf("[GarlicMgr] accept failed: %s; recreating listener\n", strerror(errno));
+             logprintf("[PManager] accept failed: %s; recreating listener\n", strerror(errno));
              server_recover("accept");
              sleep(1);
              continue;

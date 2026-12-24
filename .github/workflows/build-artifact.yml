@@ -37,6 +37,12 @@ jobs:
               xxd unzip ca-certificates curl \
               clang-18 llvm-18 lld-18
 
+      - name: UI tests
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npx playwright test
+
       - name: Download PS5 Payload SDK
         run: |
           curl -fLsS -o /tmp/ps5-payload-sdk.zip \
@@ -44,17 +50,27 @@ jobs:
           unzip -q /tmp/ps5-payload-sdk.zip -d /tmp
 
       - name: Build
-        run: make PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          # v* tag: that version. Otherwise <Makefile version>.<run number>.
+          BASE=$(sed -n 's/^VERSION ?= //p' Makefile)
+          VERSION="$BASE.$GITHUB_RUN_NUMBER"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION="${GITHUB_REF#refs/tags/v}"; fi
+          if [[ -n "$RELEASE_TAG" ]]; then VERSION="${RELEASE_TAG#v}"; fi
+          echo "PM_TAG=v$VERSION" >> "$GITHUB_ENV"
+          make PS5_PAYLOAD_SDK=/tmp/ps5-payload-sdk VERSION="$VERSION"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: garlic-savemgr
-          path: garlic-savemgr.elf
+          name: pmanager
+          path: pmanager.elf
         continue-on-error: true
 
-      - name: Create release (on tag push or request)
-        if: ${{ startsWith(github.ref, 'refs/tags/') || github.event.inputs.release_tag != '' }}
+      # A push to main publishes v<version>.<run number>; a v* tag publishes that tag.
+      - name: Create release
+        if: ${{ github.event_name == 'push' || github.event.inputs.release_tag != '' }}
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -62,6 +78,7 @@ jobs:
           TAG=""
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then TAG="${GITHUB_REF#refs/tags/}"; fi
           TAG="${TAG:-${{ github.event.inputs.release_tag }}}"
+          TAG="${TAG:-$PM_TAG}"
           API="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}"
           if [ "$GITHUB_SERVER_URL" = "https://github.com" ]; then
               API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
@@ -73,9 +90,9 @@ jobs:
                   gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
                       --title "$TAG" --target "$GITHUB_SHA" --notes ""
               fi
-              gh release delete-asset "$TAG" garlic-savemgr.elf \
+              gh release delete-asset "$TAG" pmanager.elf \
                   --repo "$GITHUB_REPOSITORY" --yes || true
-              gh release upload "$TAG" garlic-savemgr.elf \
+              gh release upload "$TAG" pmanager.elf \
                   --repo "$GITHUB_REPOSITORY" --clobber
           else
               # Re-use existing release for the tag if present, else create one.
@@ -93,12 +110,32 @@ jobs:
 
               # Overwrite the asset if it already exists, then upload.
               curl -fsS -H "Authorization: token $TOKEN" "$API/releases/$REL_ID/assets" \
-                  | python3 -c 'import json,sys; [print(a["id"]) for a in json.load(sys.stdin) if a["name"]=="garlic-savemgr.elf"]' \
+                  | python3 -c 'import json,sys; [print(a["id"]) for a in json.load(sys.stdin) if a["name"]=="pmanager.elf"]' \
                   | while read aid; do
                       [ -n "$aid" ] && curl -fsS -X DELETE -H "Authorization: token $TOKEN" \
                           "$API/releases/$REL_ID/assets/$aid"
                     done
               curl -fsS -X POST -H "Authorization: token $TOKEN" \
-                  -F "attachment=@garlic-savemgr.elf" \
-                  "$API/releases/$REL_ID/assets?name=garlic-savemgr.elf"
+                  -F "attachment=@pmanager.elf" \
+                  "$API/releases/$REL_ID/assets?name=pmanager.elf"
           fi
+
+      # Payload Manager reads payloads.json from main, so it is updated after the
+      # release exists. Pushes made with GITHUB_TOKEN do not start a new run.
+      - name: Update Payload Manager catalog
+        if: ${{ github.server_url == 'https://github.com' && github.event_name != 'pull_request' }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -eu
+          cp pmanager.elf /tmp/pmanager.elf
+          git fetch origin "$DEFAULT_BRANCH"
+          git checkout -f "$DEFAULT_BRANCH"
+          git reset --hard "origin/$DEFAULT_BRANCH"
+          python3 scripts/render-payload-catalog.py --repository "$GITHUB_REPOSITORY" \
+              --version "$PM_TAG" --artifact /tmp/pmanager.elf
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add payloads.json
+          git commit -m "Update Payload Manager catalog for $PM_TAG"
+          git push origin "$DEFAULT_BRANCH"
