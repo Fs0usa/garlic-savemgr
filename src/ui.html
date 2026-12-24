@@ -543,6 +543,11 @@
     .payloads { margin-top: 10px }
     .payload-actions { margin-top: auto }
     .payload-actions .btn { margin-top: 0 }
+    .payload-card { position: relative }
+    .payload-card h2 { padding-right: 44px }
+    .payload-card .gear { position: absolute; top: 12px; right: 12px; display: grid; place-items: center; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--dm); cursor: pointer }
+    .payload-card .gear:hover { background: var(--btn); color: var(--tx) }
+    .home .btn.outline { background: transparent; border: 1px solid var(--ac); color: var(--ac) }
     .home .dlnk { margin-top: 0 }
 
     .queue-page { flex: 1; min-height: 0; overflow: auto; padding: 20px 24px }
@@ -560,6 +565,17 @@
     #googleCode svg.qr { width: 220px; height: 220px; fill: initial; stroke: none; border-radius: 8px; display: block }
     #googleCode a { color: var(--ac); overflow-wrap: anywhere }
     #googleCode strong { display: block; font-size: 30px; letter-spacing: .12em; margin: 12px 0 4px; user-select: text }
+    .bk-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px }
+    .bk-tag { padding: 2px 7px; border: 1px solid var(--ac); border-radius: 999px; font-size: 10px; color: var(--ac) }
+    .bk-tag.stale { border-style: dashed; border-color: var(--dm); color: var(--dm) }
+    .bk-tag.none { border-color: var(--bd); color: var(--dm) }
+    .bk-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; font-size: 11px; color: var(--dm) }
+    .modal-back { position: fixed; inset: 0; z-index: 999; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(0,0,0,.7) }
+    .modal { width: 100%; max-width: 340px; padding: 22px; border: 1px solid var(--bd); border-radius: 16px; background: var(--s1) }
+    .modal h2 { font-size: 16px; margin-bottom: 14px; overflow-wrap: anywhere }
+    .modal label { display: block; font-size: 12px; color: var(--dm) }
+    .modal input { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding: 0 12px; background: var(--bg); border: 1px solid var(--btn-bd); border-radius: 12px; color: var(--tx) }
+    .modal .help { font-size: 11px; color: var(--dm); margin: 8px 0 14px }
     .logw[hidden] { display: none }
     .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
     .logs-page .cat-actions { margin-top: 0 }
@@ -1075,7 +1091,7 @@ const HOME_CARDS = [
   { id: 'saves', title: 'Saves', hint: 'Browse, download and manage saves', action: 'Open saves', run: "switchTab('browse')" },
   { id: 'settings', title: 'PManager settings', hint: 'Backup destinations and automatic backup', action: 'Open settings', run: "switchTab('settings')" }
 ];
-let homeConfig = { hidden: [], links: [], ports: {}, hiddenPayloads: [] };
+let homeConfig = { hidden: [], links: [], ports: {}, hiddenPayloads: [], shownPayloads: [] };
 let homeEditing = false;
 let homePayloads = null; /* null until Payload Manager has answered */
 
@@ -1095,7 +1111,8 @@ async function loadHome() {
       hidden: Array.isArray(d.hidden) ? d.hidden : [],
       links: Array.isArray(d.links) ? d.links : [],
       ports: d.ports && typeof d.ports === 'object' ? d.ports : {},
-      hiddenPayloads: Array.isArray(d.hiddenPayloads) ? d.hiddenPayloads : []
+      hiddenPayloads: Array.isArray(d.hiddenPayloads) ? d.hiddenPayloads : [],
+      shownPayloads: Array.isArray(d.shownPayloads) ? d.shownPayloads : []
     };
   } catch (e) {}
   if (tab === 'home') renderHome();
@@ -1131,6 +1148,25 @@ async function launchPayload(payload, button) {
   button.disabled = false;
 }
 
+function configurePort(payload) {
+  const m = document.createElement('div');
+  m.className = 'modal-back';
+  m.innerHTML = '<form class="modal" novalidate><h2>' + esc(payload.name) + '</h2>'
+    + '<label>Port of its web page<input type="number" id="portValue" min="1" max="65535" value="' + (validPort(homeConfig.ports[payload.key]) || '') + '"></label>'
+    + '<p class="help">Leave empty to remove the port.</p>'
+    + '<div><button type="submit" class="btn grn">Save</button> <button type="button" class="btn" id="portCancel">Cancel</button></div></form>';
+  document.body.appendChild(m);
+  m.querySelector('input').focus();
+  m.querySelector('#portCancel').onclick = () => m.remove();
+  m.querySelector('form').onsubmit = e => {
+    e.preventDefault();
+    const port = validPort(m.querySelector('input').value);
+    if (port) homeConfig.ports[payload.key] = port; else delete homeConfig.ports[payload.key];
+    m.remove();
+    saveHome(); renderHome();
+  };
+}
+
 async function loadHomePayloads() {
   try {
     const d = await (await fetch('/api/pldmgr/payloads')).json();
@@ -1152,6 +1188,14 @@ function openLink(port, label) {
   return '<a class="dlnk" href="' + esc(portUrl(port)) + '">' + esc(label) + '</a>';
 }
 
+/* Without a port a payload is hidden, unless it was chosen to be shown. */
+function payloadHidden(key) {
+  if (homeConfig.hiddenPayloads.includes(key)) return true;
+  return !homeConfig.shownPayloads.includes(key) && !validPort(homeConfig.ports[key]);
+}
+
+const GEAR_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-2.7-1.1l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0-1.1-2.7H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.1-2.7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 2.7-1.1V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0 1.1 2.7h.1a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1.1z"/></svg>';
+
 function homeWidgetsHtml() {
   let h = HOME_CARDS.filter(c => homeEditing || !homeConfig.hidden.includes(c.id)).map(c => homeCard(c.title, c.hint,
     homeEditing
@@ -1170,17 +1214,18 @@ function homePayloadsHtml() {
   if (homePayloads === null) return '<p class="help">Asking Payload Manager...</p>';
   if (!homePayloads) return '<p class="help">Payload Manager did not answer on port 8084. Start it on the PS5, then press Refresh.</p>';
   if (!homePayloads.length) return '<p class="help">Payload Manager has no payloads yet.</p>';
-  const hidden = key => homeConfig.hiddenPayloads.includes(key);
+  const hidden = payloadHidden;
   const count = homePayloads.filter(p => hidden(p.key)).length;
   const note = count && !homeEditing
-    ? '<p class="help">' + count + ' hidden. Press "Hide or show" to bring them back.</p>' : '';
+    ? '<p class="help">' + count + ' hidden. Payloads without a port are hidden until you press "Hide or show".</p>' : '';
   const cards = homePayloads.map((p, i) => {
     if (hidden(p.key) && !homeEditing) return '';
     const port = validPort(homeConfig.ports[p.key]);
-    const body = '<div class="payload-actions">'
-      + '<input type="number" min="1" max="65535" placeholder="Port" aria-label="Port for ' + esc(p.name) + '" data-port="' + i + '" value="' + (port || '') + '">'
+    const gear = '<button type="button" class="gear" data-gear="' + i + '" aria-label="Set the port of ' + esc(p.name) + '" title="Set port">' + GEAR_ICON + '</button>';
+    const body = gear
+      + '<div class="payload-actions">'
       + (port ? openLink(port, 'Open') : '')
-      + (p.slot ? '<button type="button" class="btn grn" data-launch="' + i + '" aria-label="Launch ' + esc(p.name) + '">Launch</button>' : '')
+      + (p.slot ? '<button type="button" class="btn outline" data-launch="' + i + '" aria-label="Launch ' + esc(p.name) + '">Launch</button>' : '')
       + (homeEditing ? '<button type="button" class="btn" data-payload="' + i + '" aria-label="' + (hidden(p.key) ? 'Show ' : 'Hide ') + esc(p.name) + '">'
         + (hidden(p.key) ? 'Show' : 'Hide') + '</button>' : '') + '</div>';
     return homeCard(p.name, p.detail, body, 'payload-card');
@@ -1201,15 +1246,17 @@ function renderHome() {
       : '')
     + '<div class="home-head"><h3>Payloads</h3><span><button type="button" class="btn" id="payloadEdit">' + (homeEditing ? 'Done' : 'Hide or show') + '</button> '
     + '<button type="button" class="btn" id="payloadRefresh">Refresh</button></span></div>'
-    + '<p class="help">From Payload Manager. Launch starts a payload. To open its web page, type its port.</p>'
+    + '<p class="help">From Payload Manager. Launch starts a payload. To open its web page, set its port with the gear.</p>'
     + '<div class="payloads">' + homePayloadsHtml() + '</div></div>';
 
   $('homeEdit').onclick = $('payloadEdit').onclick = () => { homeEditing = !homeEditing; renderHome(); };
   c.querySelectorAll('[data-launch]').forEach(b => { b.onclick = () => launchPayload(homePayloads[Number(b.dataset.launch)], b); });
+  c.querySelectorAll('[data-gear]').forEach(b => { b.onclick = () => configurePort(homePayloads[Number(b.dataset.gear)]); });
   c.querySelectorAll('[data-payload]').forEach(b => { b.onclick = () => {
     const key = homePayloads[Number(b.dataset.payload)].key;
-    const list = homeConfig.hiddenPayloads;
-    homeConfig.hiddenPayloads = list.includes(key) ? list.filter(x => x !== key) : list.concat(key);
+    const show = payloadHidden(key);
+    homeConfig.hiddenPayloads = homeConfig.hiddenPayloads.filter(x => x !== key).concat(show ? [] : [key]);
+    homeConfig.shownPayloads = homeConfig.shownPayloads.filter(x => x !== key).concat(show ? [key] : []);
     saveHome(); renderHome();
   }; });
   $('payloadRefresh').onclick = () => { homePayloads = null; renderHome(); loadHomePayloads(); };
@@ -1220,12 +1267,6 @@ function renderHome() {
   }; });
   c.querySelectorAll('[data-remove]').forEach(b => { b.onclick = () => {
     homeConfig.links.splice(Number(b.dataset.remove), 1);
-    saveHome(); renderHome();
-  }; });
-  c.querySelectorAll('[data-port]').forEach(input => { input.onchange = () => {
-    const key = homePayloads[Number(input.dataset.port)].key;
-    const port = validPort(input.value);
-    if (port) homeConfig.ports[key] = port; else delete homeConfig.ports[key];
     saveHome(); renderHome();
   }; });
   if ($('linkForm')) $('linkForm').onsubmit = e => {
@@ -1243,6 +1284,7 @@ async function load() {
     const r = await fetch('/api/saves');
     const d = await r.json();
     S = d.saves || [];
+    loadBackups();
     bulkSel.clear();
     renderL();
     renderTB();
@@ -1356,7 +1398,7 @@ function renderGroup(g, h) {
     h += '<div class="sv' + (i === si ? ' sel' : '') + '" onclick="sel(' + i + ')">';
     h += '<div class="sv-row">' + bulkTitleCheckbox(g.title_id, anyUsb) + thumbHtml(g.name);
     h += '<div class="sv-body"><div class="tid">' + bu + badge + esc(g.name) + tdots + '</div>';
-    h += '<div class="sn">' + esc(s.save_name) + '</div></div></div></div>';
+    h += '<div class="sn">' + esc(s.save_name) + '</div>' + (anyUsb ? '' : backupTagsHtml(g.title_id)) + '</div></div></div>';
   } else {
     const open = exG.has(gkey);
     const anySel = g.items.includes(si);
@@ -1364,7 +1406,7 @@ function renderGroup(g, h) {
     h += '<div class="sv' + (anySel ? ' sel' : '') + '" onclick="togG(\'' + gesc + '\',event)" style="cursor:pointer">';
     h += '<div class="sv-row">' + bulkTitleCheckbox(g.title_id, anyUsb) + thumbHtml(g.name);
     h += '<div class="sv-body"><div class="tid">' + badge + (open ? '\u25BE ' : '\u25B8 ') + esc(g.name) + tdots + '</div>';
-    h += '<div class="sn">' + esc(t('saves.count', '{count} saves', {count: g.items.length})) + '</div></div></div></div>';
+    h += '<div class="sn">' + esc(t('saves.count', '{count} saves', {count: g.items.length})) + '</div>' + (anyUsb ? '' : backupTagsHtml(g.title_id)) + '</div></div></div>';
     if (open) {
       g.items.forEach(i => {
         const s = S[i];
@@ -1377,6 +1419,42 @@ function renderGroup(g, h) {
     }
   }
   return h;
+}
+
+/* ── Where each game is backed up ──────────────────── */
+let backups = { places: [], checking: false, checked_at: 0 };
+let backupPoll = 0;
+
+/* The PS5 answers from its cache at once and checks the destinations behind it. */
+async function loadBackups(refresh) {
+  clearTimeout(backupPoll);
+  try {
+    const d = await (await fetch('/api/backups' + (refresh ? '?refresh=1' : ''))).json();
+    if (!Array.isArray(d.places)) return;
+    backups = d;
+  } catch (e) { return; }
+  if (tab === 'browse') renderL();
+  if (backups.checking) backupPoll = setTimeout(loadBackups, 2000);
+}
+
+function placeName(id) {
+  if (id === 'local') return 'PS5 folder';
+  if (id === 'usb') return 'USB';
+  return id.startsWith('ftp:') ? 'FTP ' + id.split(':')[1] : id;
+}
+
+function backupTagsHtml(titleId) {
+  if (!backups.places.length) return '';
+  const tags = backups.places.filter(p => p.titles.includes(titleId)).map(p =>
+    '<span class="bk-tag' + (p.reachable ? '' : ' stale') + '" title="' + (p.reachable ? 'Backed up here' : 'Last known: this destination cannot be reached now') + '">'
+    + esc(placeName(p.id)) + '</span>').join('');
+  return '<div class="bk-tags">' + (tags || (backups.checked_at ? '<span class="bk-tag none">Not backed up</span>' : '')) + '</div>';
+}
+
+function backupStatusHtml() {
+  if (!backups.places.length && !backups.checking) return '';
+  return '<div class="bk-status"><span>' + (backups.checking ? 'Checking backups...' : 'Backup tags checked') + '</span>'
+    + '<button type="button" class="btn" onclick="loadBackups(true)"' + (backups.checking ? ' disabled' : '') + '>Check again</button></div>';
 }
 
 function renderL() {
@@ -1400,7 +1478,7 @@ function renderL() {
   let h = '';
   groups.forEach(g => { h = renderGroup(g, h); });
 
-  $('svs').innerHTML = h;
+  $('svs').innerHTML = backupStatusHtml() + h;
   updateBulkBar();
 }
 
@@ -5347,6 +5425,7 @@ async function bulkBackup(dest) {
     updateBulkBar();
     renderTB();
     renderCt();
+    loadBackups();
   }
 }
 
@@ -5394,6 +5473,7 @@ async function retryBackups(items) {
     updateBulkBar();
     renderTB();
     renderQueue();
+    loadBackups();
   }
 }
 

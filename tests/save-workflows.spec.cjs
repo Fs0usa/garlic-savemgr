@@ -566,12 +566,14 @@ test('Home saves shortcuts and opens payload ports without launching anything', 
     '/api/pldmgr/payloads': route => json(route, { items: [{ id: 'ftpsrv', name: 'FTP server', version: '1.2', filename: 'ftpsrv.elf' }], usb: [] }),
   });
   await page.evaluate(() => loadHome());
-  await expect(page.locator('.payload-card')).toContainText('FTP server');
-  await expect(page.locator('.payload-card').getByText('Open', { exact: true })).toHaveCount(0);
-  await page.getByRole('spinbutton', { name: 'Port for FTP server' }).fill('2121');
-  await page.getByRole('spinbutton', { name: 'Port for FTP server' }).blur();
+  await expect(page.locator('.payloads')).toContainText('1 hidden');
+  await expect(page.locator('.payload-card')).toHaveCount(0);
+  await page.locator('#payloadEdit').click();
+  await page.getByRole('button', { name: 'Set the port of FTP server' }).click();
+  await expect(page.locator('.payload-card input')).toHaveCount(0);
+  await page.getByRole('spinbutton', { name: 'Port of its web page' }).fill('2121');
+  await page.locator('.modal').getByRole('button', { name: 'Save' }).click();
   await expect(page.locator('.payload-card a')).toHaveAttribute('href', 'http://savemgr.local:2121/');
-  await page.locator('#homeEdit').click();
   await page.locator('#linkName').fill('Web manager');
   await page.locator('#linkPort').fill('8080');
   await page.getByRole('button', { name: 'Add shortcut' }).click();
@@ -582,7 +584,6 @@ test('Home saves shortcuts and opens payload ports without launching anything', 
   await expect.poll(() => saved.hiddenPayloads).toEqual(['ftpsrv']);
   await page.locator('#payloadEdit').click();
   await expect(page.locator('.payload-card')).toHaveCount(0);
-  await expect(page.locator('.payloads')).toContainText('1 hidden');
   await page.locator('#payloadEdit').click();
   await page.getByRole('button', { name: 'Show FTP server' }).click();
   await expect.poll(() => saved.hiddenPayloads).toEqual([]);
@@ -595,6 +596,7 @@ test('Launch asks first and then starts the chosen payload', async ({ page }) =>
     '/api/pldmgr/launch': route => { launched.push(route.request().url().split('?')[1]); return json(route, { ok: true }); },
   });
   await page.evaluate(() => loadHome());
+  await page.locator('#payloadEdit').click();
   await page.getByRole('button', { name: 'Launch FTP server' }).click();
   await page.locator('#cmNo').click();
   expect(launched).toEqual([]);
@@ -659,4 +661,16 @@ test('Linking Google shows the code and a QR code, then confirms', async ({ page
   await expect(page.locator('#googleCode strong')).toHaveText('ABCD-EFGH');
   await expect(page.locator('#googleCode svg')).toBeVisible();
   await expect(page.locator('#googleStatus')).toHaveText('A Google account is linked.', { timeout: 10000 });
+});
+
+test('Games show where they are backed up', async ({ page }) => {
+  await openBackups(page, [], []);
+  await page.route('**/api/backups*', route => json(route, { checking: false, checked_at: 1, places: [
+    { id: 'ftp:nas:21:me', reachable: true, titles: ['PPSA00001'] },
+    { id: 'usb', reachable: false, titles: ['PPSA00001'] },
+  ] }));
+  await page.evaluate(() => { tab = 'browse'; return loadBackups(); });
+  await expect(page.locator('.bk-tag', { hasText: 'FTP nas' })).toHaveCount(1);
+  await expect(page.locator('.bk-tag.stale')).toHaveText('USB');
+  await expect(page.locator('.bk-tag.none')).toHaveText('Not backed up');
 });

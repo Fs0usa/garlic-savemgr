@@ -4119,6 +4119,301 @@ static int cloud_retry_wait(int attempt, const char *where) {
     return garlic_lifecycle_pause((unsigned)(PM_RETRY_DELAY * attempt)) != 0;
 }
 
+static void home_send_json(int sock, const char *body, size_t len);
+void http_json(int sock, const char *json);
+/* ── Where each game is backed up ───────────────────────────────
+ * Answers come from a cache, saved in BK_CACHE so it survives a restart. A
+ * background thread then asks every destination and corrects it. A destination
+ * that cannot be reached keeps its last known answer. */
+#define BK_CACHE      "/data/garlic/backup_index.txt"
+#define BK_MAX_PLACES (2 + CLOUD_MAX_FTP)
+#define BK_MAX_TITLES 512
+#define BK_STALE_SECONDS 300
+
+typedef struct {
+    char id[400];
+    int reachable, count;
+    char titles[BK_MAX_TITLES][10];
+} bk_place_t;
+
+static pthread_mutex_t g_bk_mtx = PTHREAD_MUTEX_INITIALIZER;
+static bk_place_t g_bk[BK_MAX_PLACES];
+static int g_bk_places, g_bk_checking, g_bk_again;
+static time_t g_bk_checked;
+
+static int bk_title_ok(const char *name) {
+    return strlen(name) == 9 && strspn(name, "ACPSU0123456789") == 9;
+}
+
+static void bk_add(bk_place_t *place, const char *title) {
+    if (!bk_title_ok(title)) return;
+    for (int i = 0; i < place->count; i++)
+        if (!strcmp(place->titles[i], title)) return;
+    if (place->count < BK_MAX_TITLES) snprintf(place->titles[place->count++], 10, "%s", title);
+}
+
+/* Call with g_bk_mtx held. */
+static bk_place_t *bk_find(const char *id, int create) {
+    for (int i = 0; i < g_bk_places; i++)
+        if (!strcmp(g_bk[i].id, id)) return &g_bk[i];
+    if (!create || g_bk_places >= BK_MAX_PLACES) return NULL;
+    bk_place_t *place = &g_bk[g_bk_places++];
+    memset(place, 0, sizeof(*place));
+    snprintf(place->id, sizeof(place->id), "%s", id);
+    place->reachable = 1;
+    return place;
+}
+
+static void bk_save_locked(void) {
+    mkdir("/data/garlic", 0777);
+    FILE *f = fopen(BK_CACHE ".tmp", "w");
+    if (!f) return;
+    for (int p = 0; p < g_bk_places; p++)
+        for (int i = 0; i < g_bk[p].count; i++)
+            fprintf(f, "%s\t%s\n", g_bk[p].id, g_bk[p].titles[i]);
+    if (fclose(f) == 0) rename(BK_CACHE ".tmp", BK_CACHE);
+}
+
+static void bk_load(void) {
+    FILE *f = fopen(BK_CACHE, "r");
+    if (!f) return;
+    char line[512];
+    pthread_mutex_lock(&g_bk_mtx);
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = 0;
+        char *tab = strrchr(line, '\t');
+        if (!tab) continue;
+        *tab = 0;
+        bk_place_t *place = bk_find(line, 1);
+        if (place) bk_add(place, tab + 1);
+    }
+    pthread_mutex_unlock(&g_bk_mtx);
+    fclose(f);
+}
+
+/* A finished upload is known at once, without asking the destination. */
+static void bk_mark(const char *id, const char *title) {
+    pthread_mutex_lock(&g_bk_mtx);
+    bk_place_t *place = bk_find(id, 1);
+    if (place) {
+        bk_add(place, title);
+        bk_save_locked();
+    }
+    pthread_mutex_unlock(&g_bk_mtx);
+}
+
+static int bk_is_zip(const char *name) {
+    size_t n = strlen(name);
+    return n > 4 && !strcmp(name + n - 4, ".zip");
+}
+
+/* <base>/<title>/<user>/<something>.zip */
+static void bk_scan_folder(const char *base, bk_place_t *found) {
+    DIR *titles = opendir(base);
+    if (!titles) return;
+    struct dirent *title, *user, *file;
+    while ((title = readdir(titles))) {
+        if (!bk_title_ok(title->d_name)) continue;
+        char path[MAX_PATH_LEN];
+        snprintf(path, sizeof(path), "%s/%s", base, title->d_name);
+        DIR *users = opendir(path);
+        while (users && (user = readdir(users))) {
+            if (user->d_name[0] == '.') continue;
+            char inner[MAX_PATH_LEN];
+            snprintf(inner, sizeof(inner), "%s/%s", path, user->d_name);
+            DIR *files = opendir(inner);
+            while (files && (file = readdir(files)))
+                if (bk_is_zip(file->d_name)) bk_add(found, title->d_name);
+            if (files) closedir(files);
+        }
+        if (users) closedir(users);
+    }
+    closedir(titles);
+}
+
+/* A folder on a drive only counts while that drive is plugged in. */
+static int bk_usb_present(const char *path) {
+    if (strncmp(path, "/mnt/usb", 8) || path[8] < '0' || path[8] > '7') return 0;
+    char mount[16];
+    snprintf(mount, sizeof(mount), "/mnt/usb%c", path[8]);
+    DIR *d = opendir(mount);
+    if (!d) return 0;
+    struct dirent *ent;
+    int present = 0;
+    while (!present && (ent = readdir(d))) present = ent->d_name[0] != '.';
+    closedir(d);
+    return present;
+}
+
+/* 0 = entered, 1 = no such folder, -1 = the connection failed. */
+static int bk_ftp_cwd(ftp_client_t *ftp, const char *path) {
+    char copy[600], cmd[640], err[128];
+    snprintf(copy, sizeof(copy), "%s", path);
+    int code = ftp_cmd(ftp, "CWD /", err, sizeof(err));
+    for (char *save = NULL, *part = strtok_r(copy, "/", &save); part && code >= 0 && code < 400;
+         part = strtok_r(NULL, "/", &save)) {
+        snprintf(cmd, sizeof(cmd), "CWD %s", part);
+        code = ftp_cmd(ftp, cmd, err, sizeof(err));
+    }
+    return code < 0 ? -1 : code >= 400;
+}
+
+/* The names in the current folder, newline separated. NULL if the connection failed. */
+static char *bk_ftp_list(ftp_client_t *ftp) {
+    char err[128];
+    size_t cap = 64 * 1024, got = 0;
+    char *names = malloc(cap);
+    int data = names ? ftp_pasv_connect(ftp, err, sizeof(err)) : -1;
+    if (data < 0) { free(names); return NULL; }
+    int code = ftp_cmd(ftp, "NLST", err, sizeof(err));
+    if (code == 125 || code == 150) {
+        ssize_t n;
+        while (got < cap - 1 && (n = recv(data, names + got, cap - 1 - got, 0)) > 0) got += (size_t)n;
+        close(data);
+        code = ftp_read_response(ftp);
+    } else {
+        close(data);   /* many servers answer an empty folder without any data */
+    }
+    if (code < 0) { free(names); return NULL; }
+    names[got] = 0;
+    return names;
+}
+
+static const char *bk_next_name(char **cursor) {
+    char *line = strtok_r(NULL, "\r\n", cursor);
+    if (!line) return NULL;
+    char *slash = strrchr(line, '/');
+    return slash ? slash + 1 : line;
+}
+
+static int bk_scan_ftp(const cloud_ftp_config_t *cfg, bk_place_t *found) {
+    ftp_client_t ftp;
+    char err[256];
+    if (ftp_connect_login(&ftp, cfg, err, sizeof(err)) < 0) return 0;
+    const char *base = cfg->remote_path[0] ? cfg->remote_path : "/";
+    int entered = bk_ftp_cwd(&ftp, base), ok = entered >= 0;
+    char *titles = entered == 0 ? bk_ftp_list(&ftp) : NULL;
+    if (entered == 0 && !titles) ok = 0;
+    char *tc = titles;
+    for (char *line = titles ? strtok_r(tc, "\r\n", &tc) : NULL; ok && line; line = strtok_r(NULL, "\r\n", &tc)) {
+        char *slash = strrchr(line, '/');
+        const char *title = slash ? slash + 1 : line;
+        if (!bk_title_ok(title)) continue;
+        char path[600];
+        snprintf(path, sizeof(path), "%s/%s", base, title);
+        if (bk_ftp_cwd(&ftp, path) != 0) continue;
+        char *users = bk_ftp_list(&ftp);
+        if (!users) { ok = 0; break; }
+        char *uc = users;
+        for (char *u = strtok_r(uc, "\r\n", &uc); u; u = strtok_r(NULL, "\r\n", &uc)) {
+            char *us = strrchr(u, '/');
+            char inner[700];
+            snprintf(inner, sizeof(inner), "%s/%s", path, us ? us + 1 : u);
+            if (bk_ftp_cwd(&ftp, inner) != 0) continue;
+            char *files = bk_ftp_list(&ftp);
+            if (!files) { ok = 0; break; }
+            char *fc = files;
+            for (char *f = strtok_r(fc, "\r\n", &fc); f; f = strtok_r(NULL, "\r\n", &fc))
+                if (bk_is_zip(f)) bk_add(found, title);
+            free(files);
+        }
+        free(users);
+    }
+    free(titles);
+    ftp_close(&ftp);
+    return ok;
+}
+
+static void *bk_check_thread(void *arg) {
+    (void)arg;
+    bk_place_t *found = calloc(BK_MAX_PLACES, sizeof(*found));
+    for (;;) {
+        cloud_config_t cfg;
+        char err[256] = {0};
+        if (cloud_load_config(&cfg, err, sizeof(err)) < 0) cloud_default_config(&cfg);
+        int count = 0;
+        if (found) {
+            memset(found, 0, BK_MAX_PLACES * sizeof(*found));
+            snprintf(found[count].id, sizeof(found[0].id), "local");
+            found[count].reachable = 1;
+            bk_scan_folder(cfg.targets.local.path, &found[count++]);
+            snprintf(found[count].id, sizeof(found[0].id), "usb");
+            found[count].reachable = bk_usb_present(cfg.targets.usb.path);
+            if (found[count].reachable) bk_scan_folder(cfg.targets.usb.path, &found[count]);
+            count++;
+            for (int f = 0; f < cfg.ftp_count && count < BK_MAX_PLACES; f++, count++) {
+                snprintf(found[count].id, sizeof(found[0].id), "ftp:%s:%d:%s", cfg.ftps[f].host, cfg.ftps[f].port, cfg.ftps[f].user);
+                found[count].reachable = bk_scan_ftp(&cfg.ftps[f], &found[count]);
+            }
+        }
+        pthread_mutex_lock(&g_bk_mtx);
+        if (count) {
+            /* unreachable destinations keep what was last known */
+            for (int i = 0; i < count; i++) {
+                bk_place_t *old = bk_find(found[i].id, 0);
+                if (!found[i].reachable && old) {
+                    memcpy(found[i].titles, old->titles, sizeof(old->titles));
+                    found[i].count = old->count;
+                }
+            }
+            memcpy(g_bk, found, (size_t)count * sizeof(*found));
+            g_bk_places = count;
+            g_bk_checked = time(NULL);
+            bk_save_locked();
+        }
+        int again = g_bk_again;
+        g_bk_again = 0;
+        if (!again) g_bk_checking = 0;
+        pthread_mutex_unlock(&g_bk_mtx);
+        if (!again) break;
+    }
+    free(found);
+    return NULL;
+}
+
+static void bk_check_async(void) {
+    pthread_mutex_lock(&g_bk_mtx);
+    if (g_bk_checking) {
+        g_bk_again = 1;
+    } else {
+        pthread_t thread;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 2 * 1024 * 1024);
+        g_bk_checking = pthread_create(&thread, &attr, bk_check_thread, NULL) == 0;
+        if (g_bk_checking) pthread_detach(thread);
+        pthread_attr_destroy(&attr);
+    }
+    pthread_mutex_unlock(&g_bk_mtx);
+}
+
+static void bk_send(int sock, const char *url) {
+    pthread_mutex_lock(&g_bk_mtx);
+    int stale = !g_bk_checking && time(NULL) - g_bk_checked >= BK_STALE_SECONDS;
+    pthread_mutex_unlock(&g_bk_mtx);
+    if (stale || strstr(url, "refresh=1")) bk_check_async();
+
+    size_t cap = 128 * 1024, n = 0;
+    char *json = malloc(cap);
+    if (!json) { http_json(sock, "{\"places\":[]}"); return; }
+    pthread_mutex_lock(&g_bk_mtx);
+    n += (size_t)snprintf(json, cap, "{\"checking\":%s,\"checked_at\":%lld,\"places\":[",
+                          g_bk_checking ? "true" : "false", (long long)g_bk_checked);
+    for (int p = 0; p < g_bk_places && n + 1024 < cap; p++) {
+        char id[900];
+        json_escape(g_bk[p].id, id, sizeof(id));
+        n += (size_t)snprintf(json + n, cap - n, "%s{\"id\":\"%s\",\"reachable\":%s,\"titles\":[",
+                              p ? "," : "", id, g_bk[p].reachable ? "true" : "false");
+        for (int i = 0; i < g_bk[p].count && n + 32 < cap; i++)
+            n += (size_t)snprintf(json + n, cap - n, "%s\"%s\"", i ? "," : "", g_bk[p].titles[i]);
+        n += (size_t)snprintf(json + n, cap - n, "]}");
+    }
+    pthread_mutex_unlock(&g_bk_mtx);
+    snprintf(json + n, cap - n, "]}");
+    home_send_json(sock, json, strlen(json));
+    free(json);
+}
+
  static void *cloud_upload_thread(void *arg) {
      cloud_job_args_t *job = (cloud_job_args_t *)arg;
      unsigned missed_before = atomic_load(&g_missed_count);
@@ -4314,6 +4609,7 @@ static int cloud_retry_wait(int attempt, const char *where) {
                 success_count++;
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                          "%slocal:%s", all_paths[0] ? "; " : "", target_path);
+                bk_mark("local", target_title);
             } else {
                 fail_count++;
                 snprintf(err + strlen(err), sizeof(err) - strlen(err), "%slocal: %s",
@@ -4343,6 +4639,7 @@ static int cloud_retry_wait(int attempt, const char *where) {
                 success_count++;
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                          "%susb:%s", all_paths[0] ? "; " : "", target_path);
+                bk_mark("usb", target_title);
             } else {
                 fail_count++;
                 snprintf(err + strlen(err), sizeof(err) - strlen(err), "%susb: %s",
@@ -4377,6 +4674,9 @@ static int cloud_retry_wait(int attempt, const char *where) {
                 success_count++;
                 snprintf(all_paths + strlen(all_paths), sizeof(all_paths) - strlen(all_paths),
                          "%sftp:%s%s", all_paths[0] ? "; " : "", cfg.ftp.host, remote_full);
+                char place[400];
+                snprintf(place, sizeof(place), "ftp:%s:%d:%s", cfg.ftp.host, cfg.ftp.port, cfg.ftp.user);
+                bk_mark(place, target_title);
             } else {
                 fail_count++;
                 snprintf(err + strlen(err), sizeof(err) - strlen(err), "%sftp %s: %s",
@@ -5859,6 +6159,12 @@ static void cloud_send_pending(int sock) {
          char *iobuf = malloc(BUF_SIZE);
          if (iobuf) google_handle(sock, url, req, n, iobuf);
          free(iobuf);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "GET") == 0 && strncmp(url, "/api/backups", 12) == 0) {
+         bk_send(sock, url);
          close(sock);
          return NULL;
      }
@@ -10795,6 +11101,8 @@ static void cloud_send_pending(int sock) {
      else
          printf("[PManager] sceNetInit failed; cloud FTP uploads may not work\n");
      notify("PManager v" PM_VERSION ": port %d", PORT);
+     bk_load();
+     bk_check_async();
      start_auto_watcher();
 
      printf("Listening on port %d\n", PORT);

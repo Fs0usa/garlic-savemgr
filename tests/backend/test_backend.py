@@ -30,7 +30,7 @@ class FtpServer:
     def __init__(self, fail=False, delay=0.0):
         # fail: True refuses every upload, a number refuses that many.
         self.fail, self.delay, self.files, self.logins = fail, delay, {}, []
-        self.stores = 0
+        self.stores, self.down = 0, False
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -41,6 +41,9 @@ class FtpServer:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
+            if self.down:
+                conn.close()
+                continue
             threading.Thread(target=self._session, args=(conn,), daemon=True).start()
 
     def _session(self, conn):
@@ -67,6 +70,14 @@ class FtpServer:
                     data = socket.create_server(("127.0.0.1", 0))
                     port = data.getsockname()[1]
                     reply(f"227 Entering Passive Mode (127,0,0,1,{port >> 8},{port & 255})")
+                elif command == "NLST":
+                    prefix = "".join(part + "/" for part in cwd)
+                    names = sorted({k[len(prefix):].split("/")[0] for k in self.files if k.startswith(prefix)})
+                    reply("150 list follows")
+                    peer, _ = data.accept()
+                    with peer:
+                        peer.sendall("".join(n + "\r\n" for n in names).encode())
+                    reply("226 done")
                 elif command == "STOR":
                     self.stores += 1
                     if self.fail is True or self.stores <= self.fail:
@@ -316,6 +327,49 @@ class BackendTest(unittest.TestCase):
         self.start()
         wait_for(lambda: server.files and not self.pending(), "the attempt after restarting")
         self.assertEqual(self.stored(server), self.expected)
+
+    # ── where each game is backed up ────────────────────────────
+
+    def places(self, refresh=False):
+        if refresh:
+            api("/api/backups?refresh=1")  # once: asking again would queue another check
+
+        def done():
+            answer = api("/api/backups")
+            return not answer["checking"] and answer
+        answer = wait_for(done, "the destinations to be checked")
+        return {p["id"].split(":")[0]: (p["titles"], p["reachable"]) for p in answer["places"]}
+
+    def test_backups_are_tagged_and_removed_files_are_noticed(self):
+        server = self.ftp()
+        self.configure(server)
+        self.backup("ftp")
+        self.backup("local")
+        places = self.places()
+        self.assertEqual((places["ftp"][0], places["local"][0]), ([TITLE], [TITLE]))
+        server.files.clear()
+        shutil.rmtree("/data/garlic/backups")
+        places = self.places(refresh=True)
+        self.assertEqual((places["ftp"][0], places["local"][0]), ([], []))
+
+    def test_backups_made_elsewhere_are_found(self):
+        server = self.ftp()
+        server.files["backups/CUSA00009/all/old.zip"] = b"x"
+        self.configure(server)
+        put("/mnt/usb0/garlic-backups/CUSA00007/all/old.zip", b"x")
+        places = self.places(refresh=True)
+        self.assertEqual((places["ftp"][0], places["usb"][0]), (["CUSA00009"], ["CUSA00007"]))
+
+    def test_cached_tags_survive_a_restart_while_a_server_is_down(self):
+        server = self.ftp()
+        self.configure(server)
+        self.backup("ftp")
+        server.down = True
+        self.processes[0].kill()
+        self.processes[0].wait()
+        self.start()
+        self.assertIn(TITLE, api("/api/backups")["places"][-1]["titles"])
+        self.assertEqual(self.places(refresh=True)["ftp"], ([TITLE], False))
 
     # ── linking Google Drive ────────────────────────────────────
 
