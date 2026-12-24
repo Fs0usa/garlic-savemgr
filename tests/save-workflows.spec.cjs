@@ -486,7 +486,7 @@ test('decrypted automatic-backup setting defaults off and survives save', async 
 async function openBackups(page, usb, calls) {
   const save = id => ({ title_id: id, title_name: id, save_name: 'sdimg_A', type: 'ps5', uid: '18c60ea3' });
   await openApp(page, {
-    '/api/usb_list': route => json(route, { usb }),
+    '/api/usb_list': route => json(route, { usb, marked: usb }),
     '/api/settings/cloud': route => json(route, { config: { ftp_servers: [{ host: 'nas' }] } }),
     '/api/cloud/upload_title': (route, url) => {
       calls.push(url.searchParams.get('target') + ':' + url.searchParams.get('id'));
@@ -531,7 +531,7 @@ test('USB backup is refused when no drive is plugged in', async ({ page }) => {
   const calls = [];
   await openBackups(page, [], calls);
   await page.locator('#bkUsb').click();
-  await expect(page.locator('#log')).toContainText('No USB drive at /mnt/usb0');
+  await expect(page.locator('#log')).toContainText('No USB drive has a file called save-here');
   expect(calls).toEqual([]);
 });
 
@@ -731,8 +731,19 @@ test('Back up all then power off needs two confirmations and stays on when a bac
   await page.getByRole('button', { name: 'Continue' }).click();
   await page.getByRole('button', { name: 'Cancel' }).click();
   expect(offs).toBe(0);
-  for (const [result, expected] of [[{ failed: 1, total: 3, blocked: [] }, 0], [{ failed: 0, total: 3, blocked: ['USB backup'] }, 0], [{ failed: 0, total: 3, blocked: [] }, 1]]) {
+  for (const [result, expected] of [[{ failed: 1, total: 3 }, 0], [{ failed: 0, total: 3 }, 1]]) {
     await page.evaluate(async r => { bulkBackup = async () => r; await backupThenPowerOff(); }, result);
     expect(offs).toBe(expected);
   }
+});
+
+test('Settings confirms which USB drive is detected', async ({ page }) => {
+  await openBackups(page, [], []);
+  let marked = [];
+  await page.route('**/api/usb_list', route => json(route, { usb: [0], marked }));
+  await page.evaluate(() => { document.body.insertAdjacentHTML('beforeend', '<span id="usbTag"></span>'); return showUsbState(); });
+  await expect(page.locator('#usbTag')).toHaveText('USB drive found, but no save-here file');
+  marked = [2];
+  await page.evaluate(() => showUsbState());
+  await expect(page.locator('#usbTag')).toHaveText('USB drive detected: usb2');
 });

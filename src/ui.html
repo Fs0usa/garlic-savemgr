@@ -578,6 +578,8 @@
     .modal .help { font-size: 11px; color: var(--dm); margin: 8px 0 14px; word-break: normal; overflow-wrap: break-word }
     .power-actions { display: flex; flex-wrap: wrap; gap: 10px }
     .power-after { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; padding: 12px 16px; border: 1px solid var(--ac); border-radius: 14px; font-size: 13px }
+    .usb-state { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 8px 0 }
+    .bk-tag.ok { border-color: #3fbf7f; color: #3fbf7f }
     .logw[hidden] { display: none }
     .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
     .logs-page .cat-actions { margin-top: 0 }
@@ -1803,6 +1805,9 @@ async function renderSettings() {
       + settingsCategory('folders', 'USB and PS5 folders', 'Where ZIP backups are written',
         check('setTargetUsb', 'Include USB folder in automatic backups', usbTarget.enabled)
         + settingsInput('setTargetUsbPath', 'USB folder', usbTarget.path || '/mnt/usb0/garlic-backups')
+        + '<div class="usb-state"><span class="bk-tag none" id="usbTag" role="status">Looking for a USB drive...</span>'
+        + '<button type="button" class="btn" onclick="showUsbState()">Check again</button></div>'
+        + '<p class="help">Optional. Backups go to the USB drive that has a file called <b>save-here</b> in its top folder, whichever port it is in; the usb number above does not matter. Without such a drive, USB is skipped.</p>'
         + check('setTargetLocal', 'Include PS5 folder in automatic backups', localTarget.enabled)
         + settingsInput('setTargetLocalPath', 'PS5 folder', localTarget.path || '/data/garlic/backups')
         + settingsInput('setTargetKeepLast', 'Keep last N backups per game (0 = keep all)', String(targets.keep_last || 0), 'number', 'min="0" max="1000" step="1"')
@@ -5101,7 +5106,21 @@ function hasPs5BackupTargets(cfg) {
 
 let queueDraining = false;
 
+/* Confirms in Settings which drive USB backups would go to. */
+async function showUsbState() {
+  let d = null;
+  try { d = await (await fetch('/api/usb_list')).json(); } catch (e) {}
+  const tag = $('usbTag');
+  if (!tag) return;
+  const marked = (d && d.marked) || [];
+  tag.className = 'bk-tag' + (marked.length ? ' ok' : ' none');
+  tag.textContent = !d ? 'Could not check the USB drives'
+    : marked.length ? 'USB drive detected: usb' + marked[0] + (marked.length > 1 ? ' (first of ' + marked.length + ' marked)' : '')
+    : (d.usb || []).length ? 'USB drive found, but no save-here file' : 'No USB drive detected';
+}
+
 async function refreshAutoStatus() {
+  showUsbState();
   if (!$('autoStatus')) return;
   try {
     const r = await fetch('/api/cloud/auto_status');
@@ -5412,14 +5431,10 @@ async function prepareBackup(dest, cfg) {
   const targets = cfg.backup_targets || {};
   if (dest === 'local') return (id, p, only) => uploadTitleTo(id, 'local', p, only);
   if (dest === 'usb') {
-    /* Without the drive, the PS5 would create the folder on internal storage
-     * and report success. */
-    const path = (targets.usb && targets.usb.path) || '/mnt/usb0/garlic-backups';
-    const port = path.match(/^\/mnt\/usb(\d)(\/|$)/);
-    if (!port) throw new Error('The USB folder in Settings must start with /mnt/usb0 to /mnt/usb7');
+    /* USB is optional and goes to the drive carrying a "save-here" file. */
     const d = await (await fetch('/api/usb_list')).json();
-    if (!(d.usb || []).map(Number).includes(Number(port[1])))
-      throw new Error('No USB drive at /mnt/usb' + port[1] + '. Plug one in or change the USB folder in Settings');
+    if (!(d.marked || []).length)
+      throw new Error('No USB drive has a file called save-here. Add an empty one to the top folder of the drive to use it');
     return (id, p, only) => uploadTitleTo(id, 'usb', p, only);
   }
   const ftp = hasFtpServer(cfg);
@@ -5541,9 +5556,7 @@ async function bulkBackup(dest, chosen) {
       }
       log(BACKUP_NAMES[d] + ' finished: ' + ok + '/' + titles.length + ' game(s)', ok === titles.length ? 'ok' : 'err');
     }
-    /* A skipped destination only matters if it was switched on in Settings. */
-    const on = cfg.backup_targets || {};
-    outcome = { failed, total, blocked: skipped.filter(d => d === 'usb' && on.usb && on.usb.enabled).map(d => BACKUP_NAMES[d]) };
+    outcome = { failed, total };
     const problems = (failed ? failed + ' failed. ' : '') + (skipped.length ? 'Skipped: ' + skipped.map(d => BACKUP_NAMES[d]).join(', ') + '. ' : '');
     showJob(problems ? 'Backup finished with problems' : 'Backup complete',
       problems ? problems + 'See the terminal for details.' : titles.length + ' game(s) backed up',
@@ -5583,8 +5596,7 @@ async function backupThenPowerOff() {
   if (!powerAfterBackup) return;
   powerAfterBackup = false;
   const why = !result || !result.total ? 'the backup did not run'
-    : result.failed ? result.failed + ' backup(s) failed'
-    : result.blocked.length ? result.blocked.join(', ') + ' is switched on but was skipped' : '';
+    : result.failed ? result.failed + ' backup(s) failed' : '';
   if (why) {
     setPowerMessage('Not powered off: ' + why + '.');
     log('Not powering off: ' + why, 'err');

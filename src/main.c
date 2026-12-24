@@ -4230,18 +4230,29 @@ static void bk_scan_folder(const char *base, bk_place_t *found) {
     closedir(titles);
 }
 
-/* A folder on a drive only counts while that drive is plugged in. */
-static int bk_usb_present(const char *path) {
-    if (strncmp(path, "/mnt/usb", 8) || path[8] < '0' || path[8] > '7') return 0;
-    char mount[16];
-    snprintf(mount, sizeof(mount), "/mnt/usb%c", path[8]);
-    DIR *d = opendir(mount);
-    if (!d) return 0;
-    struct dirent *ent;
-    int present = 0;
-    while (!present && (ent = readdir(d))) present = ent->d_name[0] != '.';
-    closedir(d);
-    return present;
+/* USB backups go to the drive carrying a file called save-here, whichever port
+ * it is in. ".txt" is accepted because Windows adds it without showing it. */
+static int usb_is_marked(int port) {
+    static const char *names[] = { "save-here", "save-here.txt" };
+    for (size_t i = 0; i < 2; i++) {
+        char path[64];
+        struct stat st;
+        snprintf(path, sizeof(path), "/mnt/usb%d/%s", port, names[i]);
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) return 1;
+    }
+    return 0;
+}
+
+/* The configured folder, moved to the marked drive. 0 if no drive is marked. */
+static int usb_marked_path(const char *configured, char *out, size_t cap) {
+    const char *folder = "/garlic-backups";
+    if (configured && !strncmp(configured, "/mnt/usb", 8) && configured[8]) folder = configured + 9;
+    for (int port = 0; port < 8; port++) {
+        if (!usb_is_marked(port)) continue;
+        snprintf(out, cap, "/mnt/usb%d%s", port, folder);
+        return 1;
+    }
+    return 0;
 }
 
 /* 0 = entered, 1 = no such folder, -1 = the connection failed. */
@@ -4333,8 +4344,9 @@ static void *bk_check_thread(void *arg) {
             found[count].reachable = 1;
             bk_scan_folder(cfg.targets.local.path, &found[count++]);
             snprintf(found[count].id, sizeof(found[0].id), "usb");
-            found[count].reachable = bk_usb_present(cfg.targets.usb.path);
-            if (found[count].reachable) bk_scan_folder(cfg.targets.usb.path, &found[count]);
+            char usb_path[MAX_PATH_LEN];
+            found[count].reachable = usb_marked_path(cfg.targets.usb.path, usb_path, sizeof(usb_path));
+            if (found[count].reachable) bk_scan_folder(usb_path, &found[count]);
             count++;
             for (int f = 0; f < cfg.ftp_count && count < BK_MAX_PLACES; f++, count++) {
                 snprintf(found[count].id, sizeof(found[0].id), "ftp:%s:%d:%s", cfg.ftps[f].host, cfg.ftps[f].port, cfg.ftps[f].user);
@@ -4558,6 +4570,25 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
          cfg.ftp_count = kept;
          cfg.targets.ftp_enabled &= kept > 0;
      }
+     int usb_missing = 0;
+     if (cfg.targets.usb.enabled) {
+         char usb_path[MAX_PATH_LEN];
+         if (usb_marked_path(cfg.targets.usb.path, usb_path, sizeof(usb_path))) {
+             snprintf(cfg.targets.usb.path, sizeof(cfg.targets.usb.path), "%s", usb_path);
+         } else {
+             usb_missing = 1;
+             cfg.targets.usb.enabled = 0;
+             logprintf("[PManager] USB backup skipped: no drive has a file called save-here");
+         }
+     }
+     /* USB is optional: an automatic backup with nowhere else to go is not a failure. */
+     if (usb_missing && job->auto_job && !cfg.targets.local.enabled && !cfg.targets.ftp_enabled &&
+         !(cfg.targets.drive_enabled && cfg.auto_backup.queue_for_browser_drive)) {
+         if (job->is_title) cloud_pending_save(job->title_id, "");
+         cloud_set_done(1, NULL, NULL);
+         free(job);
+         return NULL;
+     }
      char *iobuf = malloc(BUF_SIZE);
      if (!iobuf) {
          cloud_set_done(0, "Out of memory", NULL);
@@ -4711,7 +4742,8 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
         int need_zip = unchanged < target_total;
 
         if (target_total <= 0) {
-            snprintf(err, sizeof(err), "No backup targets are enabled");
+            snprintf(err, sizeof(err), "%s", usb_missing ? "No USB drive has a file called save-here"
+                                                           : "No backup targets are enabled");
             ret = -1;
         } else if (need_zip) {
             cloud_set_step(30, "Packaging backup ZIP", remote_full);
@@ -6960,7 +6992,7 @@ static void cloud_send_pending(int sock) {
 
      /* GET /api/usb_list -> detect connected USB drives */
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/usb_list") == 0) {
-         char json[256] = "{\"usb\":[";
+         char json[512] = "{\"usb\":[";
          int pos = strlen(json), first = 1;
          for (int u = 0; u < 8; u++) {
              char mp[32];
@@ -6984,6 +7016,9 @@ static void cloud_send_pending(int sock) {
                  }
              }
          }
+         pos += snprintf(json + pos, sizeof(json) - pos, "],\"marked\":[");
+         for (int u = 0, any = 0; u < 8; u++)
+             if (usb_is_marked(u)) pos += snprintf(json + pos, sizeof(json) - pos, "%s%d", any++ ? "," : "", u);
          snprintf(json + pos, sizeof(json) - pos, "]}");
          http_json(sock, json);
          return;

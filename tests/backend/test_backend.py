@@ -230,7 +230,7 @@ class BackendTest(unittest.TestCase):
         self.assertFalse(job["last_ok"], job)
 
     def test_local_and_usb_destinations_write_a_valid_zip(self):
-        os.makedirs("/mnt/usb0")
+        put("/mnt/usb0/save-here", b"")
         self.configure()
         for target, folder in (("local", "/data/garlic/backups"), ("usb", "/mnt/usb0/garlic-backups")):
             job = self.backup(target)
@@ -356,6 +356,7 @@ class BackendTest(unittest.TestCase):
         server = self.ftp()
         server.files["backups/CUSA00009/all/old.zip"] = b"x"
         self.configure(server)
+        put("/mnt/usb0/save-here", b"")
         put("/mnt/usb0/garlic-backups/CUSA00007/all/old.zip", b"x")
         places = self.places(refresh=True)
         self.assertEqual((places["ftp"][0], places["usb"][0]), (["CUSA00009"], ["CUSA00007"]))
@@ -487,6 +488,22 @@ class BackendTest(unittest.TestCase):
         self.assertIn("transfer is running", self.power_off()["error"])
         time.sleep(1)
         self.assertEqual(self.shutdown_calls(), [])
+
+    def test_usb_goes_to_the_drive_marked_save_here(self):
+        put("/mnt/usb0/other-file", b"x")
+        put("/mnt/usb3/save-here.txt", b"")
+        self.configure()
+        self.backup("usb")
+        self.assertTrue(os.listdir(f"/mnt/usb3/garlic-backups/{TITLE}/all"))
+        self.assertFalse(os.path.exists("/mnt/usb0/garlic-backups"))
+        self.assertEqual(api("/api/usb_list")["marked"], [3])
+
+    def test_usb_without_a_marked_drive_writes_nothing(self):
+        put("/mnt/usb0/other-file", b"x")
+        self.configure()
+        job = self.backup("usb")
+        self.assertIn("save-here", job["last_error"])
+        self.assertFalse(os.path.exists("/mnt/usb0/garlic-backups"))
 
     # ── logs ────────────────────────────────────────────────────
 
