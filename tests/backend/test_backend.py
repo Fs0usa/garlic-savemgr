@@ -602,7 +602,8 @@ class BackendTest(unittest.TestCase):
 
     # ── launching through Payload Manager ───────────────────────
 
-    def payload_manager(self, reply):
+    def payload_manager(self, reply, old=None):
+        """`old` is the /loadpayload answer of a version without /api/v1."""
         seen = []
         server = socket.create_server(("127.0.0.1", 8084))
 
@@ -620,7 +621,11 @@ class BackendTest(unittest.TestCase):
                     return
                 with conn:
                     seen.append(conn.recv(4096).decode())
-                    conn.sendall(("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + json.dumps(reply)).encode())
+                    if old is None:
+                        body = json.dumps(reply)
+                    else:
+                        body = old if seen[-1].startswith("POST /loadpayload:") else "404 Not Found\n"
+                    conn.sendall(("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + body).encode())
 
         threading.Thread(target=serve, daemon=True).start()
         return seen
@@ -636,6 +641,17 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(self.launch("repo%2Fftpsrv%401a", {"X-PManager-Request": "1"}), {"ok": True})
         self.assertTrue(seen[0].startswith("POST /api/v1/launch?slot=repo/ftpsrv@1a HTTP/1.0\r\n"), seen[0])
         self.assertIn("\r\nX-PLDMGR-Request: 1\r\n", seen[0])
+
+    def test_launch_works_with_an_older_payload_manager(self):
+        seen = self.payload_manager(None, old="OK")
+        self.assertEqual(self.launch("repo%2Fftpsrv%401a", {"X-PManager-Request": "1"}), {"ok": True})
+        self.assertTrue(seen[-1].startswith("POST /loadpayload:repo/ftpsrv@1a HTTP/1.0\r\n"), seen[-1])
+        self.assertIn("X-PLDMGR-Request: 1", seen[-1])
+
+    def test_a_launch_the_older_payload_manager_refuses_is_reported_and_logged(self):
+        self.payload_manager(None, old="Failed to launch payload\n")
+        self.assertFalse(self.launch("repo%2Fx", {"X-PManager-Request": "1"})["ok"])
+        self.assertIn("Failed to launch payload", str(call("/api/log")))
 
     def test_launch_refuses_other_websites_and_header_injection(self):
         seen = self.payload_manager({"ok": True})

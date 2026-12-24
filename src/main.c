@@ -5352,15 +5352,37 @@ static void home_handle_post(int sock, char *iobuf, char *req, int n) {
     free(body);
 }
 
-/* Starts an installed payload through Payload Manager's API, which only accepts
- * other payloads, not web pages from other ports. */
+/* One POST to Payload Manager. `reply` gets the whole answer; -1 if unreachable. */
+static int pldmgr_post(const char *path, char *reply, size_t cap) {
+    char rq[1100], err[128] = {0};
+    int fd = tcp_connect_host("127.0.0.1", PLDMGR_PORT, err, sizeof(err));
+    if (fd < 0) return -1;
+    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    snprintf(rq, sizeof(rq), "POST %s HTTP/1.0\r\nHost: 127.0.0.1:8084\r\n"
+             "X-PLDMGR-Request: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", path);
+    size_t got = 0;
+    if (send_all_fd(fd, rq, strlen(rq)) == 0) {
+        while (got < cap - 1) {
+            ssize_t r = recv(fd, reply + got, cap - 1 - got, 0);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+    }
+    close(fd);
+    reply[got] = 0;
+    return 0;
+}
+
+/* Starts an installed payload. Payload Manager 0.6.5 added /api/v1; earlier
+ * versions only have /loadpayload:<slot>, which answers with plain "OK". */
 static void home_launch_payload(int sock, const char *url, const char *req) {
     /* Other websites cannot send this header: our preflight does not allow it. */
     if (!strcasestr(req, "\r\nX-PManager-Request: 1")) {
         http_json(sock, "{\"ok\":false,\"message\":\"Request refused\"}");
         return;
     }
-    char slot[256] = {0}, encoded[768], rq[1024], reply[4096], err[128] = {0};
+    char slot[256] = {0}, encoded[768], path[900], reply[4096];
     const char *p = strstr(url, "slot=");
     if (p) url_param_decode(p + 5, slot, sizeof(slot));
     if (!slot[0]) { http_json(sock, "{\"ok\":false,\"message\":\"Missing payload\"}"); return; }
@@ -5371,25 +5393,24 @@ static void home_launch_payload(int sock, const char *url, const char *req) {
     }
     encoded[n] = 0;
 
-    int fd = tcp_connect_host("127.0.0.1", PLDMGR_PORT, err, sizeof(err));
-    if (fd < 0) { http_json(sock, "{\"ok\":false,\"message\":\"Payload Manager did not answer\"}"); return; }
-    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    snprintf(rq, sizeof(rq), "POST /api/v1/launch?slot=%s HTTP/1.0\r\nHost: 127.0.0.1:8084\r\n"
-             "X-PLDMGR-Request: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", encoded);
-    size_t got = 0;
-    if (send_all_fd(fd, rq, strlen(rq)) == 0) {
-        while (got < sizeof(reply) - 1) {
-            ssize_t r = recv(fd, reply + got, sizeof(reply) - 1 - got, 0);
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
+    snprintf(path, sizeof(path), "/api/v1/launch?slot=%s", encoded);
+    if (pldmgr_post(path, reply, sizeof(reply)) < 0) {
+        http_json(sock, "{\"ok\":false,\"message\":\"Payload Manager did not answer\"}");
+        return;
     }
-    close(fd);
-    reply[got] = 0;
     char *body = strstr(reply, "\r\n\r\n");
-    if (body && body[4] == '{') home_send_json(sock, body + 4, got - (size_t)(body + 4 - reply));
-    else http_json(sock, "{\"ok\":false,\"message\":\"Payload Manager gave no answer to the launch\"}");
+    if (body && body[4] == '{') { home_send_json(sock, body + 4, strlen(body + 4)); return; }
+
+    snprintf(path, sizeof(path), "/loadpayload:%s", encoded);
+    if (pldmgr_post(path, reply, sizeof(reply)) == 0) {
+        body = strstr(reply, "\r\n\r\n");
+        if (body && !strcmp(body + 4, "OK")) { http_json(sock, "{\"ok\":true}"); return; }
+    } else {
+        body = NULL;
+    }
+    logprintf("[PManager] ERROR launch of %s: Payload Manager answered \"%.*s\" with \"%.200s\"",
+              slot, (int)strcspn(reply, "\r\n"), reply, body ? body + 4 : "");
+    http_json(sock, "{\"ok\":false,\"message\":\"Payload Manager refused the launch; see Logs\"}");
 }
 
 /* Reads Payload Manager's list on this console. The browser cannot: Payload
