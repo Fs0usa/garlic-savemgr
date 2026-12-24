@@ -11,7 +11,7 @@ flags=(-std=gnu11 -g -O1 -D_GNU_SOURCE -fno-omit-frame-pointer -I"$root/tests/ba
 sed 's/__VERSION__/vtest/g' "$root/src/ui.html" > "$out/src_ui_html"
 (cd "$out" && xxd -i src_ui_html > ui.h)
 for source in "$root"/src/main.c "$root"/src/CMP/*.c "$root"/src/sqlite3.c "$root"/src/miniz_tinfl.c "$root"/tests/backend/stubs.c; do
-    gcc "${flags[@]}" -DPM_VERSION='"test"' -DPM_RETRY_DELAY=1 -DPM_PENDING_DELAY=4 -w -c "$source" -o "$out/$(basename "${source%.c}").o"
+    gcc "${flags[@]}" -DPM_VERSION='"test"' -DPM_RETRY_DELAY=1 -DPM_PENDING_DELAY=4 -DPM_POWER_WAIT=2 -w -c "$source" -o "$out/$(basename "${source%.c}").o"
 done
 gcc -o "$out/pmanager" "$out"/*.o -lpthread -ldl -lm
 

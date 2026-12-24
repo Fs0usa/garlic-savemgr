@@ -678,3 +678,33 @@ test('Games show where they are backed up', async ({ page }) => {
   await expect(page.locator('.bk-tag.stale')).toHaveText('USB');
   await expect(page.locator('.bk-tag.none')).toHaveText('Not backed up');
 });
+
+test('Power off asks twice and cancelling either step sends nothing', async ({ page }) => {
+  const sent = [];
+  await openApp(page, {
+    '/api/power/off': route => {
+      sent.push(route.request().headers()['x-pmanager-request']);
+      return json(route, { ok: true });
+    },
+    '/api/power/status': route => json(route, { state: 'failed', message: 'stub refused' }),
+  });
+  await page.evaluate(() => { tab = 'home'; renderCt(); });
+  const button = page.getByRole('button', { name: 'Power off PS5' });
+  const dialog = page.getByRole('alertdialog');
+
+  await button.click();
+  await expect(dialog).toContainText('jailbreak');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await button.click();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  expect(sent).toEqual([]);
+
+  await button.click();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+  await dialog.getByRole('button', { name: 'Power off', exact: true }).click();
+  await expect(page.locator('#powerStatus')).toContainText('stub refused');
+  expect(sent).toEqual(['1']);
+});

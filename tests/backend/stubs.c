@@ -115,3 +115,14 @@ int sceHttp2ReadData(int id, void *out, size_t cap) {
     return (int)n;
 }
 int sceHttp2DeleteRequest(int id) { (void)id; return 0; }
+
+/* Never powers anything off: records the call for the test to check. */
+int sceShellCoreUtilRequestShutdown(void *options) {
+    int zeroed = 1, result = 0;
+    for (int i = 0; i < 64; i++) zeroed &= !((unsigned char *)options)[i];
+    FILE *f = fopen("/data/test/shutdown_calls", "a");
+    if (f) { fprintf(f, "%s\n", zeroed ? "zeroed" : "dirty"); fclose(f); }
+    f = fopen("/data/test/shutdown_code", "r");
+    if (f) { if (fscanf(f, "%d", &result) != 1) result = 0; fclose(f); }
+    return result;
+}

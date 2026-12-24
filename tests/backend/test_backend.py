@@ -436,6 +436,58 @@ class BackendTest(unittest.TestCase):
     def zips(self):
         return [f for _, _, files in os.walk("/data/garlic/backups") for f in files if f.endswith(".zip")]
 
+    # ── power off (the call is a stub, nothing is powered off) ──
+
+    def power_off(self, header=True):
+        headers = {"X-PManager-Request": "1"} if header else {}
+        request = urllib.request.Request(BASE + "/api/power/off", data=b"", method="POST", headers=headers)
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read())
+
+    def shutdown_calls(self):
+        try:
+            with open("/data/test/shutdown_calls") as handle:
+                return handle.read().split()
+        except FileNotFoundError:
+            return []
+
+    def power_state(self, wanted):
+        def reached():
+            answer = api("/api/power/status")
+            return answer["state"] == wanted and answer
+        return wait_for(reached, f"power state {wanted}")
+
+    def test_power_off_needs_the_page_header(self):
+        self.assertIn("error", self.power_off(header=False))
+        time.sleep(1)
+        self.assertEqual(self.shutdown_calls(), [])
+
+    def test_power_off_asks_once_with_an_empty_buffer(self):
+        self.assertEqual(self.power_off(), {"ok": True})
+        self.assertIn("already", self.power_off()["error"])
+        wait_for(self.shutdown_calls, "the shutdown call")
+        answer = self.power_state("failed")  # the stub leaves the server running
+        self.assertIn("did not power off", answer["message"])
+        self.assertEqual(self.shutdown_calls(), ["zeroed"])
+        self.assertIn("Powering off the PS5", call("/api/log"))
+
+    def test_refused_power_off_is_reported(self):
+        put("/data/test/shutdown_code", b"-5")
+        self.power_off()
+        self.assertIn("0xfffffffb", self.power_state("failed")["message"])
+        self.configure(self.ftp())
+        self.assertTrue(self.backup("ftp")["last_ok"], "backups work again afterwards")
+
+    def test_no_power_off_during_a_backup_or_transfer(self):
+        self.configure(self.ftp(delay=2))
+        self.assertEqual(api(f"/api/cloud/upload_title?id={TITLE}&target=ftp"), {"ok": True})
+        self.assertIn("backup is running", self.power_off()["error"])
+        wait_for(lambda: not self.job()["running"], "the backup job")
+        self.assertTrue(api("/api/transfer_begin", {})["ok"])
+        self.assertIn("transfer is running", self.power_off()["error"])
+        time.sleep(1)
+        self.assertEqual(self.shutdown_calls(), [])
+
     # ── logs ────────────────────────────────────────────────────
 
     def test_log_explains_a_failed_backup_and_survives_a_restart(self):

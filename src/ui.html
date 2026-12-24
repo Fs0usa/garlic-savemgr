@@ -575,7 +575,7 @@
     .modal h2 { font-size: 16px; margin-bottom: 14px; overflow-wrap: anywhere }
     .modal label { display: block; font-size: 12px; color: var(--dm) }
     .modal input { display: block; width: 100%; min-height: 44px; margin-top: 6px; padding: 0 12px; background: var(--bg); border: 1px solid var(--btn-bd); border-radius: 12px; color: var(--tx) }
-    .modal .help { font-size: 11px; color: var(--dm); margin: 8px 0 14px }
+    .modal .help { font-size: 11px; color: var(--dm); margin: 8px 0 14px; word-break: normal; overflow-wrap: break-word }
     .logw[hidden] { display: none }
     .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
     .logs-page .cat-actions { margin-top: 0 }
@@ -1256,6 +1256,61 @@ function homePayloadsHtml() {
   return (cards ? '<div class="widgets">' + cards + '</div>' : '') + note;
 }
 
+/* ── Power off ──────────────────────────────────────── */
+let powerMessage = '';
+
+function setPowerMessage(text) {
+  powerMessage = text;
+  if ($('powerStatus')) $('powerStatus').textContent = text;
+}
+
+function confirmStep(title, text, yes, onYes) {
+  const m = document.createElement('div');
+  m.className = 'modal-back';
+  m.innerHTML = '<div class="modal" role="alertdialog" aria-label="' + esc(title) + '"><h2>' + esc(title) + '</h2>'
+    + '<p class="help">' + esc(text) + '</p><div><button type="button" class="btn red" data-yes>' + esc(yes)
+    + '</button> <button type="button" class="btn" data-no>Cancel</button></div></div>';
+  document.body.appendChild(m);
+  m.querySelector('[data-no]').onclick = () => m.remove();
+  m.querySelector('[data-yes]').onclick = () => { m.remove(); onYes(); };
+  m.onkeydown = e => { if (e.key === 'Escape') m.remove(); };
+  m.querySelector('[data-no]').focus();
+}
+
+/* Two separate steps, so one stray press cannot turn the console off. */
+function askPowerOff() {
+  confirmStep('Power off the PS5?', 'Save and close your game first. After powering off you need to run the jailbreak again.',
+    'Continue', () => confirmStep('Power off now?', 'The PS5 turns off and this page stops working.', 'Power off', powerOffNow));
+}
+
+async function powerOffNow() {
+  setPowerMessage('Asking the PS5 to power off...');
+  try {
+    const d = await (await fetch('/api/power/off', { method: 'POST', headers: { 'X-PManager-Request': '1' } })).json();
+    if (!d.ok) throw new Error(d.error || 'The PS5 did not accept the request');
+    log('Power off requested', 'ok');
+    setPowerMessage('The PS5 is powering off...');
+    pollPowerOff(0);
+  } catch (e) {
+    setPowerMessage('Not powered off: ' + e.message);
+    log('Power off failed: ' + e.message, 'err');
+  }
+}
+
+/* An answer that says "failed" is a failure; no answer means the console went off. */
+function pollPowerOff(tries) {
+  setTimeout(async () => {
+    let d;
+    try { d = await (await fetch('/api/power/status')).json(); }
+    catch (e) { setPowerMessage('The PS5 stopped answering, so it should be off.'); return; }
+    if (d.state === 'failed') {
+      setPowerMessage('Not powered off: ' + d.message);
+      log('Power off failed: ' + d.message, 'err');
+    } else if (tries < 20) pollPowerOff(tries + 1);
+    else setPowerMessage('The PS5 is still answering. Check the console.');
+  }, 2000);
+}
+
 function renderHome() {
   const c = $('ct');
   c.className = 'ct';
@@ -1270,7 +1325,11 @@ function renderHome() {
     + '<div class="home-head"><h3>Payloads</h3><span><button type="button" class="btn" id="payloadEdit">' + (homeEditing ? 'Done' : 'Hide or show') + '</button> '
     + '<button type="button" class="btn" id="payloadRefresh">Refresh</button></span></div>'
     + '<p class="help">From Payload Manager. Launch starts a payload. To open its web page, set its port with the gear.</p>'
-    + '<div class="payloads">' + homePayloadsHtml() + '</div></div>';
+    + '<div class="payloads">' + homePayloadsHtml() + '</div>'
+    + '<div class="home-head"><h3>Console</h3></div>'
+    + '<button type="button" class="btn red" id="powerOff">Power off PS5</button>'
+    + '<p class="help" id="powerStatus" role="status">' + esc(powerMessage) + '</p></div>';
+  $('powerOff').onclick = askPowerOff;
 
   $('homeEdit').onclick = $('payloadEdit').onclick = () => { homeEditing = !homeEditing; renderHome(); };
   c.querySelectorAll('[data-launch]').forEach(b => { b.onclick = () => launchPayload(homePayloads[Number(b.dataset.launch)], b); });

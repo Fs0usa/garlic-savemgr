@@ -5696,6 +5696,95 @@ static void google_unlink(int sock) {
 }
 
 /* Other websites cannot send the header: our preflight does not allow it. */
+/* ── Power off ───────────────────────────────────────────────────
+ * sceShellCoreUtilRequestShutdown runs the console's own shutdown. The power
+ * calls in libSceSystemService have been reported to return 0 and do nothing,
+ * and reboot() to leave the console suspended, so there is no fallback. */
+int sceShellCoreUtilRequestShutdown(void *options);
+#ifndef PM_POWER_WAIT
+#define PM_POWER_WAIT 20   /* seconds; still running after this means it failed */
+#endif
+
+static atomic_int g_power_state;   /* 0 idle, 1 shutting down, 2 failed */
+static char g_power_error[160];
+
+static void power_failed(const char *why) {
+    logprintf("[PManager] ERROR power off: %s", why);
+    pthread_mutex_lock(&g_cloud_mtx);
+    snprintf(g_power_error, sizeof(g_power_error), "%s", why);
+    g_cloud_state.running = 0;   /* backups may run again */
+    pthread_mutex_unlock(&g_cloud_mtx);
+    atomic_store(&g_power_state, 2);
+}
+
+static void *power_off_thread(void *arg) {
+    (void)arg;
+    usleep(400 * 1000);   /* let the reply reach the browser */
+    pthread_mutex_lock(&g_mtx);
+    char why[160] = {0};
+    if (garlic_transfer_busy(&g_transfer))
+        snprintf(why, sizeof(why), "A transfer started, so the PS5 was not powered off");
+    else if (g_mounted && (unmount_save() < 0 || g_mounted))
+        snprintf(why, sizeof(why), "The open save could not be closed, so the PS5 was not powered off");
+    if (!why[0]) {
+        sync();
+        unsigned char options[64] = {0};
+        logprintf("[PManager] Powering off the PS5");
+        int result = sceShellCoreUtilRequestShutdown(options);
+        if (result != 0)
+            snprintf(why, sizeof(why), "The PS5 refused to power off (error 0x%x)", (unsigned)result);
+        else {
+            sleep(PM_POWER_WAIT);
+            snprintf(why, sizeof(why), "The PS5 accepted the request but did not power off");
+        }
+    }
+    power_failed(why);
+    pthread_mutex_unlock(&g_mtx);
+    return NULL;
+}
+
+static void power_off(int sock, const char *req) {
+    char err[128];
+    if (!strcasestr(req, "\r\nX-PManager-Request: 1")) {
+        http_json(sock, "{\"error\":\"Request refused\"}");
+        return;
+    }
+    if (garlic_transfer_busy(&g_transfer)) {
+        http_json(sock, "{\"error\":\"A transfer is running. Wait for it to finish or cancel it first\"}");
+        return;
+    }
+    /* Holding the backup slot keeps a new backup from starting meanwhile. */
+    if (cloud_reserve_job("Powering off", err, sizeof(err)) < 0) {
+        http_json(sock, atomic_load(&g_power_state) == 1
+            ? "{\"error\":\"The PS5 is already powering off\"}"
+            : "{\"error\":\"A backup is running. Wait for it to finish first\"}");
+        return;
+    }
+    int free_now = 0;
+    for (int i = 0; i < 20 && !(free_now = !pthread_mutex_trylock(&g_mtx)); i++) usleep(100 * 1000);
+    if (free_now) pthread_mutex_unlock(&g_mtx);
+    atomic_store(&g_power_state, 1);
+    pthread_t thread;
+    if (!free_now || pthread_create(&thread, NULL, power_off_thread, NULL) != 0) {
+        power_failed("PManager is busy with a save. Try again when it has finished");
+        http_json(sock, "{\"error\":\"PManager is busy with a save. Try again when it has finished\"}");
+        return;
+    }
+    pthread_detach(thread);
+    http_json(sock, "{\"ok\":true}");
+}
+
+static void power_send_status(int sock) {
+    int state = atomic_load(&g_power_state);
+    char why[320], json[400];
+    pthread_mutex_lock(&g_cloud_mtx);
+    json_escape(state == 2 ? g_power_error : "", why, sizeof(why));
+    pthread_mutex_unlock(&g_cloud_mtx);
+    snprintf(json, sizeof(json), "{\"state\":\"%s\",\"message\":\"%s\"}",
+             state == 1 ? "pending" : state == 2 ? "failed" : "idle", why);
+    http_json(sock, json);
+}
+
 static void google_handle(int sock, const char *url, const char *req, int n, char *iobuf) {
     if (!strcasestr(req, "\r\nX-PManager-Request: 1")) {
         google_send_error(sock, "failed", "Request refused");
@@ -6303,6 +6392,18 @@ static void cloud_send_pending(int sock) {
 
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload", 17) == 0) {
          cloud_begin_upload_save(sock, url);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "POST") == 0 && strcmp(url, "/api/power/off") == 0) {
+         power_off(sock, req);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/power/status") == 0) {
+         power_send_status(sock);
          close(sock);
          return NULL;
      }
