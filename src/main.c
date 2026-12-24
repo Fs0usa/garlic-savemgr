@@ -4120,6 +4120,54 @@ static int cloud_retry_wait(int attempt, const char *where, const char *title, c
 
 static void home_send_json(int sock, const char *body, size_t len);
 void http_json(int sock, const char *json);
+/* ── Shared queue and history ───────────────────────────────────
+ * Kept on the PS5 so every browser sees the same, also after a restart. */
+#define QUEUE_FILE    "/data/garlic/queue.json"
+#define HISTORY_FILE  "/data/garlic/history.jsonl"
+#define HISTORY_KEEP  200
+
+static pthread_mutex_t g_history_mtx = PTHREAD_MUTEX_INITIALIZER;
+static char g_now_title[64];
+static int g_now_auto;
+
+/* The file's content, or NULL. */
+static char *read_small_file(const char *path, size_t *len) {
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    char *text = malloc(512 * 1024);
+    size_t n = text ? fread(text, 1, 512 * 1024 - 1, f) : 0;
+    fclose(f);
+    if (text) text[n] = 0;
+    *len = n;
+    return text;
+}
+
+static void history_add(const char *title, const char *target, int automatic, int ok,
+                        int done, int total, const char *error) {
+    char title_esc[128], target_esc[64], error_esc[600];
+    json_escape(title, title_esc, sizeof(title_esc));
+    json_escape(target, target_esc, sizeof(target_esc));
+    json_escape(error ? error : "", error_esc, sizeof(error_esc));
+    pthread_mutex_lock(&g_history_mtx);
+    size_t len = 0;
+    char *old = read_small_file(HISTORY_FILE, &len);
+    const char *keep = old ? old : "";
+    int lines = 0;
+    for (const char *p = keep; (p = strchr(p, '\n')); p++) lines++;
+    while (lines >= HISTORY_KEEP) { keep = strchr(keep, '\n') + 1; lines--; }
+    mkdir("/data/garlic", 0777);
+    FILE *f = fopen(HISTORY_FILE ".tmp", "w");
+    if (f) {
+        fputs(keep, f);
+        fprintf(f, "{\"at\":%lld,\"title\":\"%s\",\"target\":\"%s\",\"auto\":%s,\"ok\":%s,\"done\":%d,\"total\":%d,\"error\":\"%s\"}\n",
+                (long long)time(NULL), title_esc, target_esc, automatic ? "true" : "false",
+                ok ? "true" : "false", done, total, error_esc);
+        if (fclose(f) == 0) rename(HISTORY_FILE ".tmp", HISTORY_FILE);
+    }
+    free(old);
+    pthread_mutex_unlock(&g_history_mtx);
+}
+
 /* ── Where each game is backed up ───────────────────────────────
  * Answers come from a cache, saved in BK_CACHE so it survives a restart. A
  * background thread then asks every destination and corrects it. A destination
@@ -4542,6 +4590,10 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
          free(job);
          return NULL;
      }
+     pthread_mutex_lock(&g_history_mtx);
+     snprintf(g_now_title, sizeof(g_now_title), "%s", job->is_title ? job->title_id : job->save.title_id);
+     g_now_auto = job->auto_job;
+     pthread_mutex_unlock(&g_history_mtx);
      logprintf("[PManager] Backup job started: %s, %s%s%s",
                job->is_title ? job->title_id : job->save.title_id,
                job->auto_job ? "automatic" : "requested in the browser",
@@ -4946,6 +4998,8 @@ static int us_ftp_there(const cloud_ftp_config_t *cfg, const char *key, uint64_t
          (failed[0] || atomic_load(&g_missed_count) == missed_before))
          cloud_pending_save(job->title_id, failed);
 
+     history_add(job->is_title ? job->title_id : job->save.title_id, job->target, job->auto_job,
+                 ret == 0, final_success_count, final_target_count, ret == 0 ? "" : err);
      if (ret == 0) {
          logprintf("[PManager] Cloud upload complete: %s\n", remote_full);
         if (final_target_count > 0)
@@ -5408,6 +5462,86 @@ static void home_handle_post(int sock, char *iobuf, char *req, int n) {
     if (fd >= 0 && close(fd) != 0) ok = 0;
     if (ok && rename(HOME_CONFIG_PATH ".tmp", HOME_CONFIG_PATH) != 0) ok = 0;
     http_json(sock, ok ? "{\"ok\":true}" : "{\"error\":\"Cannot save home layout\"}");
+    free(body);
+}
+
+/* Changing shared state needs the header other websites cannot send. */
+static int pm_request(const char *req) {
+    return strcasestr(req, "\r\nX-PManager-Request: 1") != NULL;
+}
+
+static void queue_send(int sock) {
+    size_t len = 0;
+    char *text = read_small_file(QUEUE_FILE, &len);
+    struct stat st;
+    long long age = stat(QUEUE_FILE, &st) == 0 ? (long long)(time(NULL) - st.st_mtime) : 0;
+    char title[128];
+    pthread_mutex_lock(&g_history_mtx);
+    json_escape(g_now_title, title, sizeof(title));
+    int automatic = g_now_auto;
+    pthread_mutex_unlock(&g_history_mtx);
+    size_t cap = len + 512;
+    char *json = malloc(cap);
+    if (json) {
+        int n = snprintf(json, cap, "{\"job\":{\"title\":\"%s\",\"auto\":%s},\"age\":%lld,\"queue\":%s}",
+                         title, automatic ? "true" : "false", age < 0 ? 0 : age,
+                         text && text[0] == '{' ? text : "null");
+        home_send_json(sock, json, (size_t)n);
+    }
+    free(json);
+    free(text);
+}
+
+static void history_send(int sock) {
+    size_t len = 0;
+    pthread_mutex_lock(&g_history_mtx);
+    char *text = read_small_file(HISTORY_FILE, &len);
+    pthread_mutex_unlock(&g_history_mtx);
+    char *json = malloc(len + 32);
+    if (json) {
+        size_t n = (size_t)sprintf(json, "{\"items\":[");
+        for (size_t i = 0; i < len; i++) {
+            if (text[i] != '\n') json[n++] = text[i];
+            else if (i + 1 < len) json[n++] = ',';
+        }
+        n += (size_t)sprintf(json + n, "]}");
+        home_send_json(sock, json, n);
+    }
+    free(json);
+    free(text);
+}
+
+/* POST /api/queue stores the browser's queue; POST /api/log adds its messages. */
+static void shared_post(int sock, const char *url, char *iobuf, char *req, int n) {
+    char *body = NULL;
+    size_t len = 0;
+    char err[128] = {0};
+    if (!pm_request(req)) { http_json(sock, "{\"error\":\"Request refused\"}"); return; }
+    if (!strcmp(url, "/api/history/clear")) {
+        pthread_mutex_lock(&g_history_mtx);
+        unlink(HISTORY_FILE);
+        pthread_mutex_unlock(&g_history_mtx);
+        http_json(sock, "{\"ok\":true}");
+        return;
+    }
+    if (read_request_body(sock, req, n, iobuf, &body, &len, err, sizeof(err)) < 0 || len > 256 * 1024) {
+        http_json(sock, "{\"error\":\"Invalid request\"}");
+        free(body);
+        return;
+    }
+    if (!strcmp(url, "/api/log")) {
+        for (char *save = NULL, *line = strtok_r(body, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+            logprintf("[browser] %s", line);
+    } else {
+        mkdir("/data/garlic", 0777);
+        FILE *f = body[0] == '{' ? fopen(QUEUE_FILE ".tmp", "w") : NULL;
+        if (!f || fwrite(body, 1, len, f) != len || fclose(f) != 0 || rename(QUEUE_FILE ".tmp", QUEUE_FILE) != 0) {
+            http_json(sock, "{\"error\":\"Cannot save the queue\"}");
+            free(body);
+            return;
+        }
+    }
+    http_json(sock, "{\"ok\":true}");
     free(body);
 }
 
@@ -6410,6 +6544,29 @@ static void cloud_send_pending(int sock) {
 
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/cloud/test_ftp") == 0) {
          cloud_send_test_ftp(sock);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/queue") == 0) {
+         queue_send(sock);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "GET") == 0 && strcmp(url, "/api/history") == 0) {
+         history_send(sock);
+         close(sock);
+         return NULL;
+     }
+
+     if (strcmp(method, "POST") == 0 && (strcmp(url, "/api/queue") == 0 || strcmp(url, "/api/log") == 0
+                                         || strcmp(url, "/api/history/clear") == 0)) {
+         char *iobuf = malloc(BUF_SIZE);
+         if (iobuf) {
+             shared_post(sock, url, iobuf, req, n);
+             free(iobuf);
+         }
          close(sock);
          return NULL;
      }

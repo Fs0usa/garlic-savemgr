@@ -505,6 +505,41 @@ class BackendTest(unittest.TestCase):
         self.assertIn("save-here", job["last_error"])
         self.assertFalse(os.path.exists("/mnt/usb0/garlic-backups"))
 
+    # ── what every browser sees ─────────────────────────────────
+
+    def post(self, path, body, headers={"X-PManager-Request": "1"}):
+        request = urllib.request.Request(BASE + path, data=body, method="POST", headers=headers)
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    def restart(self):
+        self.processes[-1].kill()
+        self.processes[-1].wait()
+        self.start()
+
+    def test_queue_and_history_are_kept_on_the_ps5(self):
+        queue = {"running": False, "items": [{"id": TITLE, "dest": "local", "state": "done"}]}
+        self.assertEqual(self.post("/api/queue", json.dumps(queue).encode()), {"ok": True})
+        self.configure()
+        self.backup("local")
+        self.restart()
+        self.assertEqual(api("/api/queue")["queue"], queue)
+        (entry,) = api("/api/history")["items"]
+        self.assertEqual((entry["title"], entry["target"], entry["auto"], entry["ok"]), (TITLE, "local", False, True))
+        self.assertEqual(self.post("/api/history/clear", b""), {"ok": True})
+        self.assertEqual(api("/api/history")["items"], [])
+
+    def test_other_websites_cannot_write_the_queue_or_log(self):
+        for path in ("/api/queue", "/api/log", "/api/history/clear"):
+            self.assertIn("error", self.post(path, b'{"items":[]}', {}), path)
+        self.assertIsNone(api("/api/queue")["queue"])
+
+    def test_browser_messages_appear_in_the_shared_log(self):
+        self.post("/api/log", b"first line 100%s\nsecond line")
+        log = str(call("/api/log"))
+        self.assertIn("[browser] first line 100%s", log)
+        self.assertIn("[browser] second line", log)
+
     # ── logs ────────────────────────────────────────────────────
 
     def test_log_follows_a_backup_from_start_to_finish(self):

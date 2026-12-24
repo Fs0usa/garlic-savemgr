@@ -580,6 +580,11 @@
     .power-after { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; padding: 12px 16px; border: 1px solid var(--ac); border-radius: 14px; font-size: 13px }
     .usb-state { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 8px 0 }
     .bk-tag.ok { border-color: #3fbf7f; color: #3fbf7f }
+    .history-head { display: flex; align-items: center; justify-content: space-between; margin: 24px 0 10px }
+    .history-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 10px 14px; margin-bottom: 8px; border: 1px solid var(--bd); border-left: 3px solid #3fbf7f; border-radius: 12px; font-size: 13px; overflow-wrap: anywhere }
+    .history-row.bad { border-left-color: #a54a4a }
+    .history-row span, .history-row small { font-size: 11px; color: var(--dm) }
+    .history-row small { grid-column: 1 / -1 }
     .logw[hidden] { display: none }
     .logs-page { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 20px 24px }
     .logs-page .cat-actions { margin-top: 0 }
@@ -723,9 +728,27 @@ function esc(s) {
 const logLines = []; /* everything logged since the page was opened */
 let consoleLog = '';
 
+/* Lines on their way to the PS5 log, which every browser shows. */
+let unsentLines = [], logTimer = 0;
+function shareLog(line) {
+  unsentLines.push(line);
+  if (unsentLines.length > 200) unsentLines.shift();
+  clearTimeout(logTimer);
+  logTimer = setTimeout(async () => {
+    const lines = unsentLines.splice(0);
+    try {
+      const r = await rawFetch('/api/log', { method: 'POST', headers: { 'X-PManager-Request': '1' }, body: lines.join('\n') });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    } catch (e) { unsentLines = lines.concat(unsentLines).slice(-200); }
+    if (tab === 'logs') loadConsoleLog();
+  }, 300);
+}
+
 function log(m, c) {
   const d = $('log'), t = new Date().toLocaleTimeString();
-  logLines.push(t + '  ' + (c === 'err' ? 'ERROR ' : c === 'warn' ? 'WARNING ' : '') + m);
+  const line = (c === 'err' ? 'ERROR ' : c === 'warn' ? 'WARNING ' : '') + m;
+  logLines.push(t + '  ' + line);
+  shareLog(line);
   d.innerHTML += '<div class="ll' + (c ? ' ' + c : '') + '">'
     + '<span class="t">' + t + '</span>' + esc(m) + '</div>';
   d.scrollTop = d.scrollHeight;
@@ -737,6 +760,7 @@ function noteError(text) {
   const line = new Date().toLocaleTimeString() + '  ERROR ' + text;
   if (logLines.length && logLines[logLines.length - 1].slice(line.indexOf('  ')) === line.slice(line.indexOf('  '))) return;
   logLines.push(line);
+  shareLog('ERROR ' + text);
   if (tab === 'logs') showLogText();
 }
 window.addEventListener('error', e => noteError(e.message + ' at ' + (e.filename || 'page') + ':' + e.lineno + ':' + e.colno
@@ -757,8 +781,8 @@ window.fetch = async (input, options) => {
 
 /* ── Logs page ─────────────────────────────────────── */
 function allLogsText() {
-  return '== This browser ==\n' + (logLines.join('\n') || '(empty)')
-    + '\n\n== PManager on the PS5 ==\n' + (consoleLog.trim() || '(empty)') + '\n';
+  return (consoleLog.trim() || '(empty)')
+    + (unsentLines.length ? '\n\n== Not yet on the PS5 ==\n' + unsentLines.join('\n') : '') + '\n';
 }
 
 function showLogText() {
@@ -5464,16 +5488,76 @@ function queueRowHtml(title, detail, state, fraction, extra) {
     + '<div style="width:' + pct + '%"></div></div><small>' + esc(detail) + '</small>' + (extra || '') + '</div>';
 }
 
+/* The queue lives on the PS5: the browser running it publishes it, others follow. */
+let ownsQueue = false, sharedRemote = false, ps5Who = null, historyItems = [];
+let published = '', publishedAt = 0;
+
+async function publishQueue() {
+  if (!ownsQueue) return;
+  const running = bulkRunning;
+  const body = JSON.stringify({ running, items: backupQueue });
+  if (body === published && Date.now() - publishedAt < 10000) return;
+  try {
+    const r = await rawFetch('/api/queue', { method: 'POST', headers: { 'X-PManager-Request': '1' }, body });
+    if (!r.ok || !(await r.json()).ok) return;
+    published = body; publishedAt = Date.now();
+    if (!running && !bulkRunning) ownsQueue = false;
+  } catch (e) {}
+}
+setInterval(publishQueue, 1000);
+
+async function loadSharedQueue() {
+  let d;
+  try { d = await (await fetch('/api/queue')).json(); } catch (e) { return; }
+  ps5Who = d.job || null;
+  if (bulkRunning || ownsQueue) return;
+  const q = d.queue;
+  if (!q || !Array.isArray(q.items)) { sharedRemote = false; return; }
+  /* A browser that is still running it reports at least every 10 s, but a
+   * background tab may be slowed down. */
+  sharedRemote = !!q.running && d.age < 90;
+  backupQueue = q.items.filter(i => i && QUEUE_STATES[i.state] && BACKUP_NAMES[i.dest] && typeof i.id === 'string')
+    .map(i => ({ dest: i.dest, id: i.id, name: String(i.name || i.id), state: i.state, fraction: Number(i.fraction) || 0,
+      note: String(i.note || ''), only: String(i.only || '') }));
+  if (q.running && !sharedRemote) backupQueue.forEach(i => {
+    if (i.state === 'waiting' || i.state === 'running') { i.state = 'failed'; i.note = 'Stopped: the browser running it was closed'; }
+  });
+}
+
+async function loadHistory() {
+  try { historyItems = (await (await fetch('/api/history')).json()).items || []; } catch (e) {}
+}
+
+function historyHtml() {
+  if (!historyItems.length) return '';
+  return '<div class="history-head"><h3>History</h3><button type="button" class="btn" id="clearHistory">Clear history</button></div>'
+    + historyItems.slice().reverse().map(h => {
+      const where = h.target ? (BACKUP_NAMES[h.target] || (h.target === 'ftp' ? 'Cloud backup' : h.target)) : 'Backup';
+      return '<div class="history-row ' + (h.ok ? 'ok' : 'bad') + '"><strong>' + esc(gameName(h.title)) + '</strong>'
+        + '<span>' + esc(new Date(h.at * 1000).toLocaleString()) + '</span>'
+        + '<small>' + esc((h.auto ? 'Automatic · ' : '') + where + ' · '
+          + (h.ok ? 'done' + (h.total ? ' (' + h.done + ' of ' + h.total + ' destinations)' : '') : 'failed: ' + h.error)) + '</small></div>';
+    }).join('');
+}
+
+async function clearHistory() {
+  await fetch('/api/history/clear', { method: 'POST', headers: { 'X-PManager-Request': '1' } });
+  historyItems = [];
+  renderQueue();
+}
+
 function renderQueue() {
   if (tab !== 'queue') return;
   const c = $('ct');
   c.className = 'ct';
   const mine = backupQueue.map((q, i) => queueRowHtml(q.name, BACKUP_NAMES[q.dest] + (q.note ? ': ' + q.note : ''), q.state, q.fraction,
-    q.state === 'failed' && !bulkRunning ? '<button type="button" class="btn" data-retry="' + i + '" aria-label="Retry ' + esc(q.name) + ', ' + BACKUP_NAMES[q.dest] + '">Retry</button>' : '')).join('');
+    q.state === 'failed' && !bulkRunning && !sharedRemote ? '<button type="button" class="btn" data-retry="' + i + '" aria-label="Retry ' + esc(q.name) + ', ' + BACKUP_NAMES[q.dest] + '">Retry</button>' : '')).join('');
   const later = pendingBackups.map(id => queueRowHtml(gameName(id), 'Automatic backup failed. The PS5 tries it again about every 5 minutes.', 'waiting', 0)).join('');
   const failedItems = backupQueue.filter(q => q.state === 'failed');
-  const other = !bulkRunning && ps5Job && ps5Job.running
-    ? queueRowHtml(ps5Job.active || 'Backup', 'Started by the PS5 or another browser', 'running', (ps5Job.progress || 0) / 100) : '';
+  /* Something the queue does not list, such as an automatic backup. */
+  const other = !bulkRunning && !sharedRemote && ps5Job && ps5Job.running
+    ? queueRowHtml(ps5Who && ps5Who.title ? gameName(ps5Who.title) : ps5Job.active || 'Backup',
+      ps5Who && ps5Who.auto ? 'Automatic backup, started by the PS5' : 'Started from another browser', 'running', (ps5Job.progress || 0) / 100) : '';
   const finished = backupQueue.some(q => q.state === 'done' || q.state === 'failed');
   let page = c.querySelector('.queue-page');
   if (!page) {
@@ -5482,17 +5566,20 @@ function renderQueue() {
   }
   const html = (powerAfterBackup ? '<div class="power-after" role="status"><span>The PS5 powers off when these backups finish without errors.</span>'
       + '<button type="button" class="btn" id="keepOn">Do not power off</button></div>' : '')
-    + (finished && !bulkRunning ? '<div class="cat-actions">'
+    + (sharedRemote ? '<p class="help">Running in another browser.</p>' : '')
+    + (finished && !bulkRunning && !sharedRemote ? '<div class="cat-actions">'
       + (failedItems.length ? '<button type="button" class="btn grn" id="retryAll">Retry all failed</button> ' : '')
-      + '<button type="button" class="btn" onclick="backupQueue = []; renderQueue()">Clear list</button></div>' : '')
+      + '<button type="button" class="btn" onclick="backupQueue = []; ownsQueue = true; publishQueue(); renderQueue()">Clear list</button></div>' : '')
     + (other + mine + later || '<p class="help">Nothing is being backed up.</p>')
-    + (bulkRunning ? '<p class="help">Keep this page open until the queue finishes.</p>' : '');
+    + (bulkRunning ? '<p class="help">Keep this page open until the queue finishes.</p>' : '')
+    + historyHtml();
   /* Redrawing only on a change, and keeping the position, lets the list be scrolled. */
   if (page.lastHtml === html) return;
   const top = page.scrollTop;
   page.innerHTML = page.lastHtml = html;
   page.scrollTop = top;
   if ($('keepOn')) $('keepOn').onclick = () => { powerAfterBackup = false; log('Power off after backup cancelled', 'ok'); renderQueue(); };
+  if ($('clearHistory')) $('clearHistory').onclick = clearHistory;
   if ($('retryAll')) $('retryAll').onclick = () => retryBackups(failedItems);
   c.querySelectorAll('[data-retry]').forEach(b => { b.onclick = () => retryBackups([backupQueue[Number(b.dataset.retry)]]); });
 }
@@ -5502,6 +5589,8 @@ async function pollQueue() {
   if (tab !== 'queue') return;
   try { ps5Job = await (await fetch('/api/cloud/status')).json(); } catch (e) { ps5Job = null; }
   try { pendingBackups = (await (await fetch('/api/cloud/pending')).json()).pending || []; } catch (e) { pendingBackups = []; }
+  await loadSharedQueue();
+  await loadHistory();
   renderQueue();
   queuePoll = setTimeout(pollQueue, 2000);
 }
@@ -5512,6 +5601,13 @@ async function bulkBackup(dest, chosen) {
   const titles = chosen || actionTitles();
   if (!titles.length) return null;
   let outcome = null;
+  await loadSharedQueue();
+  if (bsy || bulkRunning || cloudBusy) return null;
+  if (sharedRemote) {
+    log('A backup queue is already running in another browser. See Queue', 'err');
+    return null;
+  }
+  ownsQueue = true;
   bulkRunning = true;
   bsy = true;
   updateBulkBar();
@@ -5611,6 +5707,7 @@ async function backupThenPowerOff() {
 /* Repeats failed queue entries, sending only to the destinations that failed. */
 async function retryBackups(items) {
   if (bsy || bulkRunning || cloudBusy || !items.length) return;
+  ownsQueue = true;
   bulkRunning = true;
   bsy = true;
   updateBulkBar();

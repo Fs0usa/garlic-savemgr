@@ -607,8 +607,12 @@ test('Launch asks first and then starts the chosen payload', async ({ page }) =>
 });
 
 test('Logs page shows both logs, copies them and downloads a txt file', async ({ page }) => {
+  let ps5Log = '[PManager] started\n';
   await openApp(page, {
-    '/api/log': route => route.fulfill({ contentType: 'text/plain', body: '[PManager] started\n' }),
+    '/api/log': route => {
+      if (route.request().method() === 'POST') { ps5Log += '[browser] ' + route.request().postData() + '\n'; return json(route, { ok: true }); }
+      return route.fulfill({ contentType: 'text/plain', body: ps5Log });
+    },
   });
   await page.locator('nav .tab[data-tab="logs"]').click();
   await expect(page.locator('#allLogs')).toContainText('[PManager] started');
@@ -746,4 +750,21 @@ test('Settings confirms which USB drive is detected', async ({ page }) => {
   marked = [2];
   await page.evaluate(() => showUsbState());
   await expect(page.locator('#usbTag')).toHaveText('USB drive detected: usb2');
+});
+
+test('Another browser sees the same queue and history', async ({ page }) => {
+  await openBackups(page, [], []);
+  let shared = { age: 2, job: {}, queue: { running: true, items: [
+    { id: 'PPSA00001', dest: 'usb', name: 'Shared game', state: 'running', fraction: 0.5 },
+    { id: 'PPSA00002', dest: 'bad', name: 'x', state: '"><img src=x>', fraction: 1 },
+  ] } };
+  await page.route('**/api/queue', route => json(route, shared));
+  await page.route('**/api/history', route => json(route, { items: [{ at: 1, title: 'PPSA00001', target: 'usb', auto: true, ok: false, error: 'drive full' }] }));
+  await page.evaluate(() => switchTab('queue'));
+  await expect(page.locator('.queue-row')).toHaveCount(1);
+  await expect(page.locator('.queue-page')).toContainText('Running in another browser');
+  await expect(page.locator('.history-row')).toContainText('failed: drive full');
+  shared = { ...shared, age: 500 };
+  await expect(page.locator('.queue-row')).toContainText('the browser running it was closed');
+  await expect(page.getByRole('button', { name: 'Retry all failed' })).toBeVisible();
 });
