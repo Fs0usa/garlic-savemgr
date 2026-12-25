@@ -772,6 +772,8 @@ window.fetch = async (input, options) => {
   const name = ((options && options.method) || 'GET') + ' ' + String(input && input.url || input).split('?')[0];
   try {
     const response = await rawFetch(input, options);
+    /* The password was set or changed elsewhere: show the sign-in page. */
+    if (response.status === 401 && !bulkRunning) location.reload();
     if (!response.ok && response.status !== 308) noteError(name + ' failed: HTTP ' + response.status + ' ' + response.statusText);
     return response;
   } catch (e) {
@@ -1845,7 +1847,14 @@ async function renderSettings() {
         + check('setAutoDecrypted', 'Store automatic backups as decrypted files (_dec.zip)', auto.decrypted)
         + check('setAutoQueueDrive', 'Queue Google Drive backups for browser upload', auto.queue_for_browser_drive !== false)
         + '<p class="help" id="autoStatus">Auto status loading...</p>')
+      + settingsCategory('password', 'Password', 'Ask for it before anyone on your network can use PManager',
+        '<p class="help" id="passwordState" role="status">Checking...</p>'
+        + settingsInput('setPassword', 'New password or PIN (4 characters or more)', '', 'password', 'autocomplete="new-password"')
+        + '<div class="cat-actions"><button type="button" class="btn" onclick="savePassword(false)">Set password</button>'
+        + '<button type="button" class="btn" onclick="savePassword(true)">Remove password</button></div>'
+        + '<p class="help">Forgot it? Delete the file <b>/data/garlic/auth</b> on the PS5 over FTP.</p>')
       + '<div class="save-bar"><button class="btn grn" onclick="saveCloudSettings()">Save Settings</button></div>';
+    showPasswordState();
     updateSettingsVisibility();
     refreshAutoStatus();
     if (window.autoStatusTimer) clearInterval(window.autoStatusTimer);
@@ -5473,6 +5482,24 @@ async function prepareBackup(dest, cfg) {
   run.ftp = ftp;
   run.drive = drive;
   return run;
+}
+
+async function showPasswordState(message) {
+  let state = 'Cannot check the password';
+  try { state = (await (await fetch('/api/password')).json()).set ? 'A password is set.' : 'No password: anyone on your network can use PManager.'; } catch (e) {}
+  if ($('passwordState')) $('passwordState').textContent = message || state;
+}
+
+async function savePassword(remove) {
+  const value = remove ? '' : $('setPassword').value;
+  if (!remove && value.length < 4) return showPasswordState('Use 4 characters or more.');
+  try {
+    const d = await (await fetch('/api/password', { method: 'POST', headers: { 'X-PManager-Request': '1' }, body: value })).json();
+    if (d.error) return showPasswordState(d.error);
+    $('setPassword').value = '';
+    log(remove ? 'Password removed' : 'Password set', 'ok');
+    showPasswordState();
+  } catch (e) { showPasswordState('Could not save: ' + e.message); }
 }
 
 /* ── Queue page ────────────────────────────────────── */

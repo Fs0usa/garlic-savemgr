@@ -3111,6 +3111,21 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      return 0;
  }
 
+ static uint32_t g_crc_table[256];
+ static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
+ static void crc32_init(void) {
+     for (uint32_t i = 0; i < 256; i++) {
+         uint32_t c = i;
+         for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320 & (-(c & 1)));
+         g_crc_table[i] = c;
+     }
+ }
+ static uint32_t crc32_add(uint32_t crc, const void *data, size_t len) {
+     pthread_once(&g_crc_once, crc32_init);
+     for (const uint8_t *p = data; len--; p++) crc = g_crc_table[(crc ^ *p) & 255] ^ (crc >> 8);
+     return crc;
+ }
+
  static int zip_write_files(zip_sink_t *sink, const zip_file_t *files, int nfiles, char *iobuf) {
      zip_entry_t *entries = malloc(nfiles * sizeof(zip_entry_t));
      if (!entries) return -1;
@@ -3147,11 +3162,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          char *buf = iobuf;
          ssize_t nr;
          while ((nr = read(fd, buf, BUF_SIZE)) > 0) {
-             for (ssize_t j = 0; j < nr; j++) {
-                 crc ^= (uint8_t)buf[j];
-                 for (int k = 0; k < 8; k++)
-                     crc = (crc >> 1) ^ (0xEDB88320 & (-(crc & 1)));
-             }
+             crc = crc32_add(crc, buf, (size_t)nr);
              if (zip_sink_write(sink, buf, (size_t)nr) < 0) {
                  close(fd);
                  free(entries);
@@ -3299,6 +3310,46 @@ static int cloud_request_target(const char *url, char *out, size_t out_sz) {
      snprintf(out, out_sz, "%s/%s/%s", base, title_id, uid);
  }
 
+static uint32_t zip_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint16_t zip_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+/* Reads a ZIP just written back and checks that every file is in it, whole. */
+static int zip_verify(const char *path, int nfiles, char *iobuf, char *err, size_t err_sz) {
+    uint8_t end[22], cd[46], lh[30], dd[4];
+    char name[1024], local[1024];
+    int fd = open(path, O_RDONLY), good = 0;
+    off_t size = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
+    if (size >= 22 && pread(fd, end, 22, size - 22) == 22 && zip_u32(end) == 0x06054b50
+        && zip_u16(end + 10) == (uint16_t)nfiles) {
+        off_t pos = zip_u32(end + 16);
+        for (; good < nfiles; good++) {
+            if (pread(fd, cd, 46, pos) != 46 || zip_u32(cd) != 0x02014b50) break;
+            uint16_t nlen = zip_u16(cd + 28);
+            off_t at = zip_u32(cd + 42);
+            if (nlen >= sizeof(name) || pread(fd, name, nlen, pos + 46) != nlen) break;
+            if (pread(fd, lh, 30, at) != 30 || zip_u32(lh) != 0x04034b50 || zip_u16(lh + 26) != nlen
+                || pread(fd, local, nlen, at + 30) != nlen || memcmp(name, local, nlen)) break;
+            off_t data = at + 30 + nlen;
+            uint32_t left = zip_u32(cd + 20), crc = 0xFFFFFFFF;
+            while (left) {
+                ssize_t nr = pread(fd, iobuf, left < BUF_SIZE ? left : BUF_SIZE, data);
+                if (nr <= 0) break;
+                crc = crc32_add(crc, iobuf, (size_t)nr);
+                data += nr;
+                left -= (uint32_t)nr;
+            }
+            if (left || pread(fd, dd, 4, data) != 4 || zip_u32(dd) != 0x08074b50
+                || (crc ^ 0xFFFFFFFF) != zip_u32(cd + 16)) break;
+            pos += 46 + nlen;
+        }
+    }
+    if (fd >= 0) close(fd);
+    if (nfiles > 0 && good == nfiles) return 0;
+    snprintf(err, err_sz, "The ZIP failed its check (%d of %d files good): a save file could not be read or changed while copying",
+             good, nfiles);
+    return -1;
+}
+
 static int cloud_stage_zip_file(const char *filename, const zip_file_t *files, int nfiles,
                                 char *iobuf, char *out_path, size_t out_path_sz,
                                 char *err, size_t err_sz) {
@@ -3315,6 +3366,18 @@ static int cloud_stage_zip_file(const char *filename, const zip_file_t *files, i
         return -1;
     }
 
+    uint64_t total = 0;
+    for (int i = 0; i < nfiles; i++) {
+        struct stat st;
+        if (stat(files[i].path, &st) == 0) total += (uint64_t)st.st_size;
+    }
+    if (total > 4000000000ULL) {
+        close(fd);
+        unlink(tmp_path);
+        snprintf(err, err_sz, "These saves are over 4 GB, too large for one ZIP");
+        return -1;
+    }
+
     zip_sink_t sink;
     sink.write = file_zip_write;
     sink.ctx = &fd;
@@ -3326,8 +3389,16 @@ static int cloud_stage_zip_file(const char *filename, const zip_file_t *files, i
         snprintf(err, err_sz, "Failed while writing staging ZIP");
         return -1;
     }
+#ifdef PM_TEST_FAULTS
+    if (access("/data/test/spoil_zip", F_OK) == 0) pwrite(fd, "spoiled", 7, 100);
+#endif
     fsync(fd);
     close(fd);
+    if (zip_verify(tmp_path, nfiles, iobuf, err, err_sz) < 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    logprintf("[PManager] ZIP checked: %s, %d file(s)", filename, nfiles);
     if (rename(tmp_path, final_path) < 0) {
         unlink(tmp_path);
         snprintf(err, err_sz, "Failed to finalize staging ZIP");
@@ -3337,12 +3408,35 @@ static int cloud_stage_zip_file(const char *filename, const zip_file_t *files, i
     return 0;
 }
 
+static int same_content(const char *a, const char *b) {
+    int fa = open(a, O_RDONLY), fb = open(b, O_RDONLY), same = 0;
+    char *x = malloc(BUF_SIZE), *y = malloc(BUF_SIZE);
+    while (fa >= 0 && fb >= 0 && x && y) {
+        ssize_t n = read(fa, x, BUF_SIZE), got = 0, r = 1;
+        if (n <= 0) { same = n == 0 && read(fb, y, 1) == 0; break; }
+        while (got < n && (r = read(fb, y + got, (size_t)(n - got))) > 0) got += r;
+        if (got != n || memcmp(x, y, (size_t)n)) break;
+    }
+    free(x);
+    free(y);
+    if (fa >= 0) close(fa);
+    if (fb >= 0) close(fb);
+    return same;
+}
+
 static int cloud_copy_file_atomic(const char *src, const char *dst, char *err, size_t err_sz) {
     char tmp[MAX_PATH_LEN];
     snprintf(tmp, sizeof(tmp), "%s.tmp", dst);
     if (copy_file(src, tmp) < 0) {
         unlink(tmp);
         snprintf(err, err_sz, "Failed to copy backup file");
+        return -1;
+    }
+    int fd = open(tmp, O_RDONLY);
+    if (fd >= 0) { fsync(fd); close(fd); }
+    if (!same_content(src, tmp)) {
+        unlink(tmp);
+        snprintf(err, err_sz, "The copy does not match the ZIP that was written");
         return -1;
     }
     if (rename(tmp, dst) < 0) {
@@ -3432,6 +3526,19 @@ static int cloud_upload_zip_file(const cloud_config_t *cfg, const char *remote_d
         return -1;
     }
     if (ftp_finish_stor(&ftp, data_sock, err, err_sz) < 0) {
+        ftp_close(&ftp);
+        return -1;
+    }
+    char safe_name[256], cmd[384], unused[256];
+    snprintf(safe_name, sizeof(safe_name), "%s", remote_name);
+    ftp_clean_segment(safe_name);
+    snprintf(cmd, sizeof(cmd), "SIZE %s", safe_name);
+    if (ftp_cmd(&ftp, cmd, unused, sizeof(unused)) != 213) {
+        logprintf("[PManager] FTP %s cannot report file sizes, so this copy was not checked", cfg->ftp.host);
+    } else if (strtoll(ftp.last + 4, NULL, 10) != total) {
+        snprintf(err, err_sz, "The server kept %lld of %lld bytes", strtoll(ftp.last + 4, NULL, 10), total);
+        snprintf(cmd, sizeof(cmd), "DELE %s", safe_name);
+        ftp_cmd(&ftp, cmd, unused, sizeof(unused));
         ftp_close(&ftp);
         return -1;
     }
@@ -6445,6 +6552,137 @@ static void cloud_send_pending(int sock) {
      return 0;
  }
 
+/* ── Password ───────────────────────────────────────────────────── */
+/* Line 1 is the password, line 2 the session token. Deleting the file (over FTP)
+ * removes a forgotten password. */
+#define AUTH_FILE "/data/garlic/auth"
+static pthread_mutex_t g_auth_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int g_auth_misses;
+static time_t g_auth_locked;
+
+static int auth_load(char *password, size_t password_sz, char token[33]) {
+    char line[128] = {0}, second[64] = {0};
+    FILE *f = fopen(AUTH_FILE, "r");
+    if (!f) return 0;
+    int ok = fgets(line, sizeof(line), f) && fgets(second, sizeof(second), f);
+    fclose(f);
+    line[strcspn(line, "\n")] = 0;
+    second[strcspn(second, "\n")] = 0;
+    if (!ok || !line[0] || strlen(second) != 32) return 0;
+    if (password) snprintf(password, password_sz, "%s", line);
+    if (token) memcpy(token, second, 33);
+    return 1;
+}
+
+static int auth_allows(const char *req) {
+    char token[33], want[48];
+    if (!auth_load(NULL, 0, token)) return 1;
+    const char *cookie = strcasestr(req, "\r\nCookie:");
+    if (!cookie) return 0;
+    snprintf(want, sizeof(want), "pm_session=%s", token);
+    const char *end = strstr(cookie + 2, "\r\n"), *hit = strstr(cookie, want);
+    return hit && end && hit < end;
+}
+
+static void auth_reply(int sock, const char *status, const char *token, const char *body) {
+    char out[768], cookie[160] = {0};
+    if (token)
+        snprintf(cookie, sizeof(cookie), "Set-Cookie: pm_session=%s; Path=/; Max-Age=31536000; HttpOnly; SameSite=Strict\r\n", token);
+    int len = snprintf(out, sizeof(out), "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n%s"
+                       "Cache-Control: no-store\r\nConnection: close\r\n\r\n%s", status, strlen(body), cookie, body);
+    send_all_fd(sock, out, (size_t)len);
+}
+
+/* POST /api/login with the password; POST /api/password with a new one, or nothing to remove it. */
+static void auth_post(int sock, const char *url, char *req, int n) {
+    char *iobuf = malloc(BUF_SIZE), *body = NULL;
+    size_t len = 0;
+    char err[128] = {0}, password[128] = {0}, token[33] = {0};
+    const char *cl = strcasestr(req, "\r\nContent-Length:");
+    int empty = !cl || !strtoul(cl + 17, NULL, 10); /* removing the password */
+    if (empty) body = calloc(1, 1);
+    if (!iobuf || !pm_request(req) || (!empty && read_request_body(sock, req, n, iobuf, &body, &len, err, sizeof(err)) < 0) || !body) {
+        auth_reply(sock, "400 Bad Request", NULL, "{\"error\":\"Invalid request\"}");
+    } else if (!strcmp(url, "/api/login")) {
+        pthread_mutex_lock(&g_auth_mtx);
+        if (!auth_load(password, sizeof(password), token)) {
+            auth_reply(sock, "200 OK", NULL, "{\"ok\":true}");
+        } else if (time(NULL) < g_auth_locked) {
+            auth_reply(sock, "429 Too Many Requests", NULL, "{\"error\":\"Too many wrong tries. Wait a minute\"}");
+        } else if (!strcmp(body, password)) {
+            g_auth_misses = 0;
+            auth_reply(sock, "200 OK", token, "{\"ok\":true}");
+        } else {
+            if (++g_auth_misses >= 5) { g_auth_misses = 0; g_auth_locked = time(NULL) + 60; }
+            logprintf("[PManager] Wrong password entered");
+            auth_reply(sock, "401 Unauthorized", NULL, "{\"error\":\"Wrong password\"}");
+        }
+        pthread_mutex_unlock(&g_auth_mtx);
+    } else if (len && (len < 4 || len > 64 || strpbrk(body, "\r\n") || strlen(body) != len)) {
+        auth_reply(sock, "200 OK", NULL, "{\"error\":\"Use 4 to 64 characters\"}");
+    } else if (!len) {
+        pthread_mutex_lock(&g_auth_mtx);
+        unlink(AUTH_FILE);
+        pthread_mutex_unlock(&g_auth_mtx);
+        logprintf("[PManager] Password removed");
+        auth_reply(sock, "200 OK", NULL, "{\"ok\":true}");
+    } else {
+        unsigned char random[16] = {0};
+        int fd = open("/dev/urandom", O_RDONLY), ok = fd >= 0 && read(fd, random, 16) == 16;
+        if (fd >= 0) close(fd);
+        for (int i = 0; i < 16; i++) snprintf(token + i * 2, 3, "%02x", random[i]);
+        pthread_mutex_lock(&g_auth_mtx);
+        mkdir("/data/garlic", 0777);
+        fd = ok ? open(AUTH_FILE ".tmp", O_CREAT | O_WRONLY | O_TRUNC, 0600) : -1;
+        char saved[128];
+        int size = snprintf(saved, sizeof(saved), "%s\n%s\n", body, token);
+        ok = fd >= 0 && write(fd, saved, (size_t)size) == size;
+        if (fd >= 0) close(fd);
+        ok = ok && rename(AUTH_FILE ".tmp", AUTH_FILE) == 0;
+        g_auth_misses = 0;
+        g_auth_locked = 0;
+        pthread_mutex_unlock(&g_auth_mtx);
+        if (ok) logprintf("[PManager] Password set");
+        auth_reply(sock, "200 OK", ok ? token : NULL, ok ? "{\"ok\":true}" : "{\"error\":\"Cannot save the password\"}");
+    }
+    free(body);
+    free(iobuf);
+}
+
+static const char LOGIN_PAGE[] =
+    "<!DOCTYPE html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>PManager</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f17;color:#eef2f8;font:16px system-ui,sans-serif}"
+    "form{width:min(320px,86vw);display:grid;gap:12px}input,button{font:inherit;padding:12px;border-radius:10px;border:1px solid #2b3445;background:#141a26;color:inherit}"
+    "button{background:#0062e0;border-color:transparent;cursor:pointer}p{margin:0;min-height:20px;font-size:13px;color:#ff8a80}</style>"
+    "<form id=f><h1>PManager</h1><label for=p>Password</label><input id=p type=password autocomplete=current-password autofocus required>"
+    "<button>Open</button><p id=m role=alert></p></form><script>f.onsubmit=async e=>{e.preventDefault();m.textContent='';"
+    "try{const r=await(await fetch('/api/login',{method:'POST',headers:{'X-PManager-Request':'1'},body:p.value})).json();"
+    "if(r.ok)location.reload();else m.textContent=r.error}catch(x){m.textContent='No answer from the PS5'}}</script></html>";
+
+/* 1 when the request was answered here. A new instance on the console itself
+ * still has to be able to stop this one. */
+static int auth_gate(int sock, const char *method, const char *url, char *req, int n) {
+    if (!strcmp(method, "OPTIONS")) return 0;
+    if (!strcmp(method, "POST") && !strcmp(url, "/api/login")) {
+        auth_post(sock, url, req, n);
+    } else if ((!strcmp(url, "/api/instance") || !strncmp(url, "/api/shutdown", 13)) && garlic_lifecycle_loopback(sock)) {
+        return 0;
+    } else if (!auth_allows(req)) {
+        if (!strcmp(method, "GET") && (!strcmp(url, "/") || !strcmp(url, "/index.html")))
+            http_send(sock, "200 OK", "text/html", LOGIN_PAGE, sizeof(LOGIN_PAGE) - 1);
+        else
+            auth_reply(sock, "401 Unauthorized", NULL, "{\"error\":\"Password needed\"}");
+    } else if (!strcmp(method, "POST") && !strcmp(url, "/api/password")) {
+        auth_post(sock, url, req, n);
+    } else if (!strcmp(method, "GET") && !strcmp(url, "/api/password")) {
+        auth_reply(sock, "200 OK", NULL, auth_load(NULL, 0, NULL) ? "{\"set\":true}" : "{\"set\":false}");
+    } else {
+        return 0;
+    }
+    close(sock);
+    return 1;
+}
+
  void *request_thread(void *arg) {
      int sock = *(int *)arg;
      free(arg);
@@ -6476,6 +6714,7 @@ static void cloud_send_pending(int sock) {
      /* without the query string, which can carry private values */
      snprintf(request_name,sizeof(request_name),"%s %.*s",method,(int)strcspn(url,"?"),url);
      pthread_setspecific(g_request_key,request_name);
+     if(auth_gate(sock,method,url,req,n))return NULL;
      if(garlic_lifecycle_http(sock,method,url,req,(size_t)n))return NULL;
 
      if (strcmp(method, "OPTIONS") == 0) {

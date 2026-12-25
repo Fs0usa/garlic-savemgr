@@ -787,3 +787,25 @@ for (const [button, rows] of [['Stop queue', 2], ['Clear queue', 0]]) {
     expect(calls).toEqual(['local:PPSA00001']);
   });
 }
+
+test('Setting and removing the password from Settings', async ({ page }) => {
+  const sent = [];
+  await openApp(page, {
+    '/api/password': route => {
+      if (route.request().method() === 'GET') return json(route, { set: sent.at(-1) === '1234' });
+      sent.push(route.request().postData() || '');
+      return json(route, { ok: true });
+    },
+  });
+  await page.locator('nav .tab[data-tab="settings"]').click();
+  await page.locator('summary', { hasText: 'Password' }).click();
+  await page.locator('#setPassword').fill('12');
+  await page.getByRole('button', { name: 'Set password' }).click();
+  await expect(page.locator('#passwordState')).toContainText('4 characters');
+  await page.locator('#setPassword').fill('1234');
+  await page.getByRole('button', { name: 'Set password' }).click();
+  await expect(page.locator('#passwordState')).toHaveText('A password is set.');
+  await page.getByRole('button', { name: 'Remove password' }).click();
+  await expect(page.locator('#passwordState')).toContainText('No password');
+  expect(sent).toEqual(['1234', '']);
+});

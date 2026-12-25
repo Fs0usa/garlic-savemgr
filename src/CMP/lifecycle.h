@@ -13,6 +13,7 @@ void garlic_lifecycle_reserve_worker(void);
 void garlic_lifecycle_set_watcher_active(int active);
 int garlic_lifecycle_stopping(void);
 int garlic_lifecycle_pause(unsigned seconds);
+int garlic_lifecycle_loopback(int sock);
 int garlic_lifecycle_http(int sock, const char *method, const char *url, const char *request,
                           size_t size);
 void *garlic_lifecycle_worker(void *argument);

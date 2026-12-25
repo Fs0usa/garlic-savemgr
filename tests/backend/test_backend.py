@@ -11,6 +11,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -31,6 +32,7 @@ class FtpServer:
         # fail: True refuses every upload, a number refuses that many.
         self.fail, self.delay, self.files, self.logins = fail, delay, {}, []
         self.stores, self.down = 0, False
+        self.size, self.lose = True, 0  # answer SIZE; bytes dropped from each file
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -88,8 +90,13 @@ class FtpServer:
                     time.sleep(self.delay)
                     with peer:
                         body = b"".join(iter(lambda: peer.recv(65536), b""))
-                    self.files["/".join(cwd + [arg])] = body
+                    self.files["/".join(cwd + [arg])] = body[:len(body) - self.lose]
                     reply("226 stored")
+                elif command == "SIZE" and self.size:
+                    reply(f"213 {len(self.files.get('/'.join(cwd + [arg]), b''))}")
+                elif command == "DELE":
+                    self.files.pop("/".join(cwd + [arg]), None)
+                    reply("250 gone")
                 elif command == "QUIT":
                     reply("221 bye")
                     return
@@ -279,6 +286,79 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(self.processes[0].wait(timeout=30), 0)
         self.assertIsNone(new.poll())
         self.assertEqual(wait_for(lambda: api("/api/home"), "the new copy to listen"), layout)
+
+    # ── backup checks ───────────────────────────────────────────
+
+    def test_a_shortened_ftp_copy_is_reported_and_removed(self):
+        server = self.ftp()
+        server.lose = 10
+        self.configure(server)
+        job = self.backup("ftp")
+        self.assertFalse(job["last_ok"], job)
+        self.assertIn("The server kept", job["last_error"])
+        self.assertEqual(server.files, {})
+
+    def test_a_server_without_size_still_takes_backups(self):
+        server = self.ftp()
+        server.size = False
+        self.configure(server)
+        self.assertTrue(self.backup("ftp")["last_ok"])
+        self.assertIn("was not checked", str(call("/api/log")))
+
+    def test_a_damaged_zip_is_not_sent_anywhere(self):
+        put("/data/test/spoil_zip", b"")
+        self.configure()
+        job = self.backup("local")
+        self.assertFalse(job["last_ok"], job)
+        self.assertIn("failed its check", job["last_error"])
+        self.assertEqual([f for _, _, files in os.walk("/data/garlic/backups") for f in files], [])
+
+    # ── password ────────────────────────────────────────────────
+
+    def status(self, path, body=None, cookie=None, headers=None):
+        headers = {"X-PManager-Request": "1"} if headers is None else headers
+        if cookie:
+            headers = {**headers, "Cookie": cookie}
+        request = urllib.request.Request(BASE + path, data=body, headers=headers,
+                                         method="GET" if body is None else "POST")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, response.read().decode(errors="replace"), response.headers.get("Set-Cookie", "")
+        except urllib.error.HTTPError as error:
+            return error.code, error.read().decode(), ""
+
+    def test_a_password_closes_everything_until_signed_in(self):
+        _, body, cookie = self.status("/api/password", b"1234")
+        self.assertIn('"ok":true', body)
+        cookie = cookie.split(";")[0]
+        for path in ("/api/settings/cloud", "/api/log", "/api/queue", "/api/password", "/api/saves"):
+            self.assertEqual(self.status(path)[0], 401, path)
+        self.assertEqual(self.status("/api/power/off", b"")[0], 401)
+        self.assertEqual(self.status("/api/password", b"")[0], 401)
+        self.assertIn("type=password", self.status("/")[1])
+        self.assertEqual(self.status("/api/log", cookie=cookie)[0], 200)
+        self.assertEqual(self.status("/api/log", cookie="pm_session=" + "0" * 32)[0], 401)
+        self.assertEqual(self.status("/api/login", b"9999")[0], 401)
+        self.assertEqual(self.status("/api/login", b"1234", headers={})[0], 400)
+        _, _, again = self.status("/api/login", b"1234")
+        self.assertEqual(again.split(";")[0], cookie)
+        self.assertIn("HttpOnly", again)
+        self.assertIn('"ok":true', self.status("/api/password", b"", cookie)[1])
+        self.assertEqual(self.status("/api/log")[0], 200)
+
+    def test_wrong_passwords_are_limited(self):
+        self.assertIn('"ok":true', self.status("/api/password", b"secret99")[1])
+        for _ in range(5):
+            self.assertEqual(self.status("/api/login", b"nope")[0], 401)
+        self.assertEqual(self.status("/api/login", b"secret99")[0], 429)
+
+    def test_a_new_copy_can_still_replace_one_with_a_password(self):
+        self.status("/api/password", b"1234")
+        with open("/data/test/server.log", "ab") as log:
+            new = subprocess.Popen([os.environ["PM_BINARY"]], stdout=log, stderr=log)
+        self.processes.append(new)
+        self.assertEqual(self.processes[0].wait(timeout=30), 0)
+        self.assertIsNone(new.poll())
 
     # ── retries ─────────────────────────────────────────────────
 

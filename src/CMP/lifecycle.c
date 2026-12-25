@@ -71,7 +71,7 @@ int garlic_lifecycle_pause(unsigned seconds) {
 }
 
 /* Identity is loopback-only. Replacement reuses the existing Kill endpoint. */
-static int garlic_lifecycle_loopback(int sock) {
+int garlic_lifecycle_loopback(int sock) {
     struct sockaddr_in peer;
     socklen_t n = sizeof(peer);
     memset(&peer, 0, sizeof(peer));
