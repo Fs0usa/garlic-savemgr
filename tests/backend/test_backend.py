@@ -753,6 +753,20 @@ class BackendTest(unittest.TestCase):
         self.assertLessEqual(set(others), left)
         self.assertEqual(len(left), 5)
 
+    def test_two_backups_are_kept_unless_zero_asks_for_all(self):
+        folder = f"/data/garlic/backups/{TITLE}/all"
+        for n in (1, 2, 3):
+            put(f"{folder}/2020010{n}-000000_{TITLE}_all_enc.zip", b"x")
+        self.assertNotIn("error", api("/api/settings/cloud", {"backup_targets": {"keep_last": 0, "local": {"enabled": True}}}))
+        self.assertTrue(self.backup("local")["last_ok"])
+        self.assertEqual(len(os.listdir(folder)), 4)
+        self.configure()  # says nothing about keep_last
+        self.assertEqual(api("/api/settings/cloud")["config"]["backup_targets"]["keep_last"], 2)
+        put(f"{SAVES}/sdimg_SLOT1", b"changed")
+        time.sleep(1.1)  # names carry the time in seconds
+        self.assertTrue(self.backup("local")["last_ok"])
+        self.assertEqual(len(os.listdir(folder)), 2)
+
     def test_a_nearly_full_drive_is_left_alone(self):
         put("/data/test/no_space", b"")
         self.configure()

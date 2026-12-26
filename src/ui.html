@@ -1837,7 +1837,7 @@ async function renderSettings() {
         + '<p class="help">Optional. Backups go to the USB drive that has a file called <b>save-here</b> in its top folder, whichever port it is in; the usb number above does not matter. Without such a drive, USB is skipped.</p>'
         + check('setTargetLocal', 'Include PS5 folder in automatic backups', localTarget.enabled)
         + settingsInput('setTargetLocalPath', 'PS5 folder', localTarget.path || '/data/garlic/backups')
-        + settingsInput('setTargetKeepLast', 'Keep last N backups per game (0 = keep all)', String(targets.keep_last || 0), 'number', 'min="0" max="1000" step="1"')
+        + settingsInput('setTargetKeepLast', 'Keep last N backups per game (0 = keep all)', String(targets.keep_last ?? 2), 'number', 'min="0" max="1000" step="1"')
         + help('After a successful backup, older ZIPs of the same game and save are deleted from these two folders only.'))
       + settingsCategory('auto', 'Automatic backup', 'Back up when a game closes',
         check('setAutoEnabled', 'Enable automatic backup after a game closes', auto.enabled || auto.auto_enabled)
@@ -2271,7 +2271,7 @@ async function saveCloudSettings() {
       },
       ftp: { enabled: servers.length > 0 },
       google_drive: { enabled: $('setTargetDrive').checked },
-      keep_last: Math.min(1000, Math.max(0, parseInt($('setTargetKeepLast').value || '0', 10) || 0))
+      keep_last: Math.min(1000, Math.max(0, parseInt($('setTargetKeepLast').value || '2', 10) || 0))
     },
     google_drive: {
       mode: 'browser',

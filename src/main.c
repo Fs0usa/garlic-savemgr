@@ -462,7 +462,7 @@
          cfg->targets.drive_enabled = (strcmp(cfg->provider, "google_drive") == 0);
          return;
      }
-     cfg->targets.keep_last = json_get_int_default(targets, "keep_last", 0);
+     cfg->targets.keep_last = json_get_int_default(targets, "keep_last", cfg->targets.keep_last);
      if (cfg->targets.keep_last < 0 || cfg->targets.keep_last > 1000) cfg->targets.keep_last = 0;
      cfg->targets.local.enabled = json_get_object_bool_default(targets, "local", "enabled", cfg->targets.local.enabled);
      if (json_get_object_string(targets, "local", "path", cfg->targets.local.path, sizeof(cfg->targets.local.path)) != 0 &&
@@ -609,6 +609,7 @@ static void cloud_default_config(cloud_config_t *cfg) {
      snprintf(cfg->drive.service_account.type, sizeof(cfg->drive.service_account.type), "service_account");
      snprintf(cfg->drive.service_account.token_uri, sizeof(cfg->drive.service_account.token_uri), "https://oauth2.googleapis.com/token");
      snprintf(cfg->drive.service_account.universe_domain, sizeof(cfg->drive.service_account.universe_domain), "googleapis.com");
+     cfg->targets.keep_last = 2;
      cfg->auto_backup.poll_seconds = 5;
      cfg->auto_backup.settle_seconds = 15;
      cfg->auto_backup.queue_for_browser_drive = 1;
@@ -850,6 +851,7 @@ static void cloud_default_config(cloud_config_t *cfg) {
      snprintf(cfg->drive.service_account.universe_domain, sizeof(cfg->drive.service_account.universe_domain), "googleapis.com");
      cfg->ftp.port = 21;
      snprintf(cfg->ftp.remote_path, sizeof(cfg->ftp.remote_path), "/");
+     cfg->targets.keep_last = 2;
      cfg->auto_backup.poll_seconds = 5;
      cfg->auto_backup.settle_seconds = 15;
      cfg->auto_backup.queue_for_browser_drive = 1;
