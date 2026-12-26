@@ -1,6 +1,6 @@
 /* PS5 system calls for the host build.
  * The "running game" is read from /data/test/running as "<app id> <title id>".
- * Notifications are appended to /data/test/notifications.
+ * PManager must not send notifications; any it does send are appended to /data/test/notifications.
  * Anything that needs a real console (mounting, registry) reports failure. */
 #include <stddef.h>
 #include <stdint.h>

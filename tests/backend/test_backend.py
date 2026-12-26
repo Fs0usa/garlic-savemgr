@@ -212,6 +212,7 @@ class BackendTest(unittest.TestCase):
             process.wait()
         for server in self.servers:
             server.close()
+        self.assertFalse(os.path.exists("/data/test/notifications"), "a message was shown on the PS5 screen")
 
     def start(self):
         with open("/data/test/server.log", "ab") as log:

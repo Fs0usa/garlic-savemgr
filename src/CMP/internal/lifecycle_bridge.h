@@ -12,7 +12,6 @@ int cmp_cloud_running(void);
 void http_json(int sock, const char *json);
 void chives_escape(const char *input, char *output, size_t capacity);
 void logprintf(const char *format, ...);
-void notify(const char *format, ...);
 void *request_thread(void *argument);
 int cleanup_web_transfer_job(garlic_transfer_control_t *control, uint64_t id, const char *base,
                              char *error, size_t capacity);

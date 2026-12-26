@@ -205,7 +205,6 @@ static void garlic_lifecycle_fail(const char *error) {
     atomic_store(&g_shutdown_phase, CMP_LIFECYCLE_FAILED);
     pthread_mutex_unlock(&g_lifecycle_mtx);
     logprintf("[PManager] Shutdown stopped: %s\n", error);
-    notify("PManager: shutdown cleanup failed; old instance kept running");
 }
 static int garlic_lifecycle_finish(void) {
     /* Watcher may start a cloud job while exiting; check it before cloud state. */

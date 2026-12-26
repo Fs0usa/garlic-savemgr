@@ -76,9 +76,6 @@
  int sceRegMgrGetBin(int, void*, size_t);
  int sceRegMgrGetStr(int, char*, size_t);
 
- typedef struct { char unused[45]; char message[3075]; } notify_request_t;
- int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int);
-
  /* OpenPsId — 16-byte device-unique identifier used in PARAMS HMAC */
  typedef struct { uint8_t id[16]; } SceKernelOpenPsId;
  int sceKernelGetOpenPsId(SceKernelOpenPsId *id);
@@ -249,17 +246,6 @@
  }
 
  /* CMP Encrypt/Resign account selection lives in CMP/accounts.c. */
-
- /* ── Notification ───────────────────────────────────────────────── */
- void notify(const char *fmt, ...) {
-     notify_request_t req;
-     memset(&req, 0, sizeof(req));
-     va_list a; va_start(a, fmt);
-     vsnprintf(req.message, sizeof(req.message), fmt, a);
-     va_end(a);
-     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
-     logprintf("[PManager] %s\n", req.message);
- }
 
  /* ── Cloud backup config/status ────────────────────────────────── */
  typedef struct {
@@ -5100,7 +5086,6 @@ static void *upload_task(void *arg) {
     if (t->ok && t->ftp) logprintf("[PManager] Upload of %s to FTP %s done: %s/%s", t->title, where, t->remote_dir, t->name);
     else if (t->ok) logprintf("[PManager] Upload of %s to %s done: %s", t->title, t->label, t->path);
     else logprintf("[PManager] Upload of %s: %s: %s", t->title, step, t->err);
-    if (!t->queued) notify("PManager: %s", step);
     return NULL;
 }
 
@@ -5483,7 +5468,7 @@ static void *upload_task(void *arg) {
             snprintf(step_msg, sizeof(step_msg), "Drive queue %s (%d/%d)",
                      ok ? "done" : "failed", target_done, target_total);
             cloud_set_step(35 + (target_done * 60 / target_total), step_msg, remote_name);
-            notify("PManager: %s", step_msg);
+            logprintf("[PManager] %s", step_msg);
         }
 
         final_success_count = success_count;
@@ -5524,19 +5509,9 @@ static void *upload_task(void *arg) {
                  ret == 0, final_success_count, final_target_count, ret == 0 ? "" : err);
      if (ret == 0) {
          logprintf("[PManager] Cloud upload complete: %s\n", remote_full);
-        if (job->queued) { /* the queue tells once, at the end */ }
-        else if (final_target_count > 0)
-            notify("PManager: backup %d/%d done", final_success_count, final_target_count);
-        else
-            notify("PManager: cloud backup complete");
          cloud_set_done(1, NULL, remote_full);
      } else {
          logprintf("[PManager] Cloud upload failed: %s\n", err);
-        if (job->queued) { /* the queue tells once, at the end */ }
-        else if (final_target_count > 0)
-            notify("PManager: backup %d/%d done", final_success_count, final_target_count);
-        else
-            notify("PManager: cloud backup failed");
          cloud_set_done(0, err[0] ? err : "Cloud upload failed", remote_full);
      }
      free(job);
@@ -6738,7 +6713,6 @@ static void *queue_thread(void *arg) {
     pthread_mutex_unlock(&g_queue_mtx);
     logprintf("[PManager] Queue %s in %lld s: %d done, %d failed", stopped ? "stopped" : "finished",
               (long long)(time(NULL) - started), done, failed);
-    notify("PManager: backups %s, %d done, %d failed", stopped ? "stopped" : "finished", done, failed);
     char why[160] = {0};
     if (power && !failed && done && power_off_start(why, sizeof(why)) < 0)
         logprintf("[PManager] ERROR power off after the backups: %s", why);
@@ -12496,11 +12470,11 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      signal(SIGCONT, handle_sigcont);
      char instance_error[256];
      if(garlic_lifecycle_start("/data/garlic-savemgr.instance.lock",PORT,INSTANCE_HANDOVER_WAIT_MS,instance_error,sizeof(instance_error))<0){
-         notify("PManager: %s",instance_error);return 1;
+         logprintf("[PManager] %s",instance_error);return 1;
      }
      g_srvfd=server_open_listener();
      if(g_srvfd<0){
-         notify("PManager: port 8082 occupied. Stop the older/other server with Stop PManager first.");
+         logprintf("[PManager] port 8082 occupied. Stop the older/other server with Stop PManager first.");
          garlic_lifecycle_release_instance();return 1;
      }
      init_crc();
@@ -12540,7 +12514,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          logprintf("[PManager] sceNetInit OK (outbound FTP enabled)\n");
      else
          logprintf("[PManager] sceNetInit failed; cloud FTP uploads may not work\n");
-     notify("PManager v" PM_VERSION ": port %d", PORT);
+     logprintf("[PManager] v" PM_VERSION ": port %d", PORT);
      bk_load();
      queue_load();
      bk_check_async();
@@ -12561,9 +12535,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
              g_resume_pending = 1;
              last_mono = mono_ms();
              if (g_srvfd >= 0)
-                 notify("PManager: resumed\nPort: %d", PORT);
+                 logprintf("[PManager] Resumed on port %d", PORT);
              else
-                 notify("PManager: resume recovery failed");
+                 logprintf("[PManager] resume recovery failed");
              continue;
          }
 
@@ -12595,7 +12569,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
              g_resume_pending = 1;
              last_mono = now;
              if (g_srvfd >= 0)
-                 notify("PManager: resumed\nPort: %d", PORT);
+                 logprintf("[PManager] Resumed on port %d", PORT);
              continue;
          }
          last_mono = now;
