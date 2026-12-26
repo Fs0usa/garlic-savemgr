@@ -483,20 +483,49 @@ test('decrypted automatic-backup setting defaults off and survives save', async 
   await expect(toggle).toBeChecked();
 });
 
+/* Stands in for the queue on the PS5. It finishes at the second look. */
+function ps5Queue(calls) {
+  const q = { items: [], running: false, stop: 0, power: false, message: '', hold: false, fails: () => false, looks: 0 };
+  q.answer = route => {
+    if (q.running && !q.hold && ++q.looks > 1) {
+      for (const i of q.items) if (i.state === 'waiting' || i.state === 'running')
+        Object.assign(i, q.stop && i.state === 'waiting' ? { state: 'cancelled', note: 'Queue stopped' }
+          : q.fails(i) ? { state: 'failed', note: 'nope' } : { state: 'done', pct: 100 });
+      q.running = false;
+    }
+    return json(route, { stop: q.stop, job: {}, queue: { running: q.running, power: q.power, message: q.message, items: q.items } });
+  };
+  q.post = (route, url) => {
+    const body = route.request().postData() || '', command = url.pathname.split('/').pop() + url.search;
+    calls.push(command + (body ? ' ' + body : ''));
+    if (command === 'run') {
+      const [head, ...games] = body.split('\n').map(l => l.split('\t'));
+      q.items = games.flatMap(([id, name]) => head[1].split(',').map(dest => ({ id, name, dest, state: 'waiting', pct: 0 })));
+      q.power = head[2] === '1';
+    }
+    if (command === 'retry') q.items.forEach(i => { if (i.state === 'failed') i.state = 'waiting'; });
+    if (command === 'run' || command === 'retry') { q.running = true; q.stop = 0; q.looks = 0; q.items.find(i => i.state === 'waiting').state = 'running'; }
+    if (command.startsWith('stop')) q.stop = q.running ? (url.search ? 2 : 1) : 0;
+    if (command.startsWith('stop?')) q.items = q.items.filter(i => i.state === 'running');
+    return json(route, { ok: true });
+  };
+  return q;
+}
+
 async function openBackups(page, usb, calls) {
+  const queue = ps5Queue(calls);
   const save = id => ({ title_id: id, title_name: id, save_name: 'sdimg_A', type: 'ps5', uid: '18c60ea3' });
   await openApp(page, {
     '/api/usb_list': route => json(route, { usb, marked: usb }),
     '/api/settings/cloud': route => json(route, { config: { ftp_servers: [{ host: 'nas' }] } }),
-    '/api/cloud/upload_title': (route, url) => {
-      calls.push(url.searchParams.get('target') + ':' + url.searchParams.get('id'));
-      return json(route, { ok: true });
-    },
     '/api/cloud/status': route => json(route, { running: false, last_ok: true }),
+    '/api/queue': queue.answer,
+    ...Object.fromEntries(['run', 'retry', 'stop', 'keepon'].map(c => ['/api/queue/' + c, queue.post])),
   });
   await page.locator('nav .tab[data-tab="browse"]').click();
   await expect(page.locator('#log .ll', { hasText: 'Loaded 0 saves' })).toHaveCount(2);
   await page.evaluate(saves => { S = saves; renderL(); }, [save('PPSA00001'), save('PPSA00002')]);
+  return queue;
 }
 
 test('Back up all sends every game to cloud, USB and PS5 folder', async ({ page }) => {
@@ -511,8 +540,7 @@ test('Back up all sends every game to cloud, USB and PS5 folder', async ({ page 
   await expect(page.locator('.queue-row.done')).toHaveCount(6);
   await page.getByRole('button', { name: 'Clear queue' }).click();
   await expect(page.locator('.queue-row')).toHaveCount(0);
-  /* one job per game, so its ZIP is built once */
-  expect(calls).toEqual(['ftp,usb,local:PPSA00001', 'ftp,usb,local:PPSA00002']);
+  expect(calls).toEqual(['run 18c60ea3\tlocal,usb,cloud\t0\nPPSA00001\tPPSA00001\nPPSA00002\tPPSA00002', 'stop?clear=1']);
 });
 
 test('ticking a game narrows the backup and its button labels', async ({ page }) => {
@@ -524,7 +552,7 @@ test('ticking a game narrows the backup and its button labels', async ({ page })
   await expect(page.locator('#bulkDumpAll')).toHaveCount(0);
   await page.locator('#bkLocal').click();
   await expect(page.locator('#log')).toContainText('Local backup finished: 1/1');
-  expect(calls).toEqual(['local:PPSA00001']);
+  expect(calls).toEqual(['run 18c60ea3\tlocal\t0\nPPSA00001\tPPSA00001']);
 });
 
 test('USB backup is refused when no drive is plugged in', async ({ page }) => {
@@ -639,17 +667,17 @@ test('configured FTP servers are collapsed to their host and open on click', asy
   await expect(page.locator('.f-host').nth(2)).toBeVisible();
 });
 
-test('A failed backup can be retried for just the destination that failed', async ({ page }) => {
+test('A failed backup can be retried', async ({ page }) => {
   const calls = [];
-  await openBackups(page, [0], calls);
-  await page.route('**/api/cloud/status', route => json(route, { running: false, last_ok: true, failed: calls.length < 2 ? 'local' : '' }));
-  await page.route('**/api/cloud/upload_title*', route => { calls.push(new URL(route.request().url()).searchParams.get('only')); return json(route, { ok: true }); });
+  const queue = await openBackups(page, [0], calls);
+  queue.fails = i => i.id === 'PPSA00002';
   await page.locator('#bkLocal').click();
   await page.locator('nav .tab[data-tab="queue"]').click();
   await expect(page.locator('.queue-row.failed')).toHaveCount(1);
-  await page.getByRole('button', { name: 'Retry all failed' }).click();
-  await expect(page.locator('.queue-row.failed')).toHaveCount(0);
-  await expect.poll(() => calls).toEqual([null, null, 'local']);
+  queue.fails = () => false;
+  await page.getByRole('button', { name: 'Retry PPSA00002, Local backup' }).click();
+  await expect(page.locator('.queue-row.done')).toHaveCount(2);
+  expect(calls[1]).toBe('retry PPSA00002\tlocal');
 });
 
 test('Linking Google shows the code and a QR code, then confirms', async ({ page }) => {
@@ -716,6 +744,7 @@ test('Power off asks twice and cancelling either step sends nothing', async ({ p
 test('The queue keeps its scroll position while it updates', async ({ page }) => {
   await openBackups(page, [], []);
   await page.evaluate(() => {
+    loadSharedQueue = async () => {};
     backupQueue = Array.from({ length: 40 }, (_, i) => ({ dest: 'local', id: 'PPSA' + i, name: 'Game ' + i, state: 'waiting', fraction: 0, note: '' }));
     switchTab('queue');
   });
@@ -753,40 +782,65 @@ test('Settings confirms which USB drive is detected', async ({ page }) => {
 });
 
 test('Another browser sees the same queue and history', async ({ page }) => {
-  await openBackups(page, [], []);
-  let shared = { age: 2, job: {}, queue: { running: true, items: [
-    { id: 'PPSA00001', dest: 'usb', name: 'Shared game', state: 'running', fraction: 0.5 },
-    { id: 'PPSA00002', dest: 'bad', name: 'x', state: '"><img src=x>', fraction: 1 },
-  ] } };
-  await page.route('**/api/queue', route => json(route, shared));
+  const queue = await openBackups(page, [], []);
+  Object.assign(queue, { running: true, hold: true, power: true, items: [
+    { id: 'PPSA00001', dest: 'usb', name: 'Shared game', state: 'running', pct: 50 },
+    { id: 'PPSA00002', dest: 'bad', name: 'x', state: '"><img src=x>', pct: 1 },
+  ] });
   await page.route('**/api/history', route => json(route, { items: [{ at: 1, title: 'PPSA00001', target: 'usb', auto: true, ok: false, error: 'drive full' }] }));
   await page.evaluate(() => switchTab('queue'));
   await expect(page.locator('.queue-row')).toHaveCount(1);
-  await expect(page.locator('.queue-page')).toContainText('Running in another browser');
+  await expect(page.locator('.queue-row')).toContainText('50%');
+  await expect(page.locator('.queue-page')).toContainText('You can close this page');
+  await expect(page.getByRole('button', { name: 'Do not power off' })).toBeVisible();
   await expect(page.locator('.history-row')).toContainText('failed: drive full');
-  shared = { ...shared, age: 500 };
-  await expect(page.locator('.queue-row')).toContainText('the browser running it was closed');
+  Object.assign(queue, { running: false, power: false, message: 'Not powered off: 1 backup(s) failed' });
+  queue.items[0].state = 'failed';
+  await expect(page.locator('.queue-page')).toContainText('Not powered off: 1 backup(s) failed');
   await expect(page.getByRole('button', { name: 'Retry all failed' })).toBeVisible();
 });
 
-for (const [button, rows] of [['Stop queue', 2], ['Clear queue', 0]]) {
+for (const [button, rows, command] of [['Stop queue', 2, 'stop'], ['Clear queue', 1, 'stop?clear=1']]) {
   test(button + ' lets the current game finish and starts no other', async ({ page }) => {
     const calls = [];
-    let running = true, stop = 0;
-    await openBackups(page, [], calls);
-    await page.route('**/api/queue', route => json(route, { stop, queue: null }));
-    await page.route('**/api/queue/stop*', route => { stop = route.request().url().includes('clear') ? 2 : 1; return json(route, { ok: true }); });
-    await page.route('**/api/cloud/status', route => json(route, { running, last_ok: true, progress: 40 }));
+    const queue = await openBackups(page, [], calls);
+    queue.hold = true;
     await page.locator('#bkLocal').click();
     await page.locator('nav .tab[data-tab="queue"]').click();
     await page.getByRole('button', { name: button }).click();
-    running = false;
+    await expect.poll(() => calls.at(-1)).toBe(command);
+    queue.hold = false;
     await expect(page.locator('#jobTitle')).toHaveText('Backup stopped');
     await expect(page.locator('.queue-row')).toHaveCount(rows);
-    if (rows) await expect(page.locator('.queue-row.cancelled')).toContainText('Queue stopped');
-    expect(calls).toEqual(['local:PPSA00001']);
+    if (rows > 1) await expect(page.locator('.queue-row.cancelled')).toContainText('Queue stopped');
   });
 }
+
+test('Google Drive uploads follow the queue and then this page powers off', async ({ page }) => {
+  const calls = [];
+  await openBackups(page, [], calls);
+  let offs = 0;
+  await page.route('**/api/settings/cloud', route => json(route, { config: { backup_targets: { google_drive: { enabled: true } } } }));
+  await page.route('**/api/power/off', route => { offs++; return json(route, { ok: true }); });
+  await page.evaluate(async () => {
+    window.drive = [];
+    googleDriveBackup = async url => { drive.push(url); };
+    await backupThenPowerOff();
+  });
+  expect(calls[0]).toMatch(/^run 18c60ea3\tlocal\t0\n/);
+  expect(await page.evaluate(() => drive.length)).toBe(2);
+  expect(offs).toBe(1);
+});
+
+test('Without Google Drive the PS5 powers itself off after the queue', async ({ page }) => {
+  const calls = [];
+  await openBackups(page, [], calls);
+  let offs = 0;
+  await page.route('**/api/power/off', route => { offs++; return json(route, { ok: true }); });
+  await page.evaluate(() => backupThenPowerOff());
+  expect(calls[0]).toMatch(/^run 18c60ea3\tlocal,cloud\t1\n/);
+  expect(offs).toBe(0);
+});
 
 test('Setting and removing the password from Settings', async ({ page }) => {
   const sent = [];

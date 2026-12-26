@@ -32,7 +32,7 @@ class FtpServer:
         # fail: True refuses every upload, a number refuses that many.
         self.fail, self.delay, self.files, self.logins = fail, delay, {}, []
         self.stores, self.down = 0, False
-        self.size, self.lose = True, 0  # answer SIZE; bytes dropped from each file
+        self.refuse, self.size, self.lose = False, True, 0  # answer SIZE; bytes dropped from each file
         self.sock = socket.create_server(("127.0.0.1", 0))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
@@ -62,7 +62,7 @@ class FtpServer:
                     reply("331 password please")
                 elif command == "PASS":
                     self.logins.append((user, arg))
-                    reply("230 ok")
+                    reply("530 no" if self.refuse else "230 ok")
                 elif command in ("TYPE", "MKD"):
                     reply("257 ok" if command == "MKD" else "200 ok")
                 elif command == "CWD":
@@ -628,33 +628,143 @@ class BackendTest(unittest.TestCase):
         self.processes[-1].wait()
         self.start()
 
-    def test_queue_and_history_are_kept_on_the_ps5(self):
-        queue = {"running": False, "items": [{"id": TITLE, "dest": "local", "state": "done"}]}
-        self.assertEqual(self.post("/api/queue", json.dumps(queue).encode()), {"ok": True})
-        self.configure()
-        self.backup("local")
+    def run_queue(self, dests, titles=(TITLE,), power=0):
+        body = f"{UID}\t{dests}\t{power}\n" + "\n".join(f"{t}\tGame {t}" for t in titles)
+        return self.post("/api/queue/run", body.encode())
+
+    def queue(self):
+        return api("/api/queue")["queue"]
+
+    def queue_done(self, timeout=40):
+        wait_for(lambda: not self.queue()["running"], "the queue to end", timeout)
+        return [(i["id"], i["dest"], i["state"]) for i in self.queue()["items"]]
+
+    def second_game(self):
+        put(f"/user/home/{UID}/savedata_prospero/PPSA00002/sdimg_B", os.urandom(50_000))
+        return (TITLE, "PPSA00002")
+
+    def test_queue_copies_every_game_to_the_ps5_first_and_reuses_the_zip(self):
+        server = self.ftp()
+        self.configure(server)
+        games = self.second_game()
+        self.assertEqual(self.run_queue("local,cloud", games), {"ok": True})
+        self.assertEqual(self.queue_done(), [(g, d, "done") for d in ("local", "cloud") for g in games])
+        log = str(call("/api/log"))
+        self.assertEqual(log.count("Packaging "), 2, "each game must be packaged once")
+        self.assertLess(log.index("Backup job started: PPSA00002"), log.index("destination ftp"))
+        self.assertEqual(len(server.files), 2)
+        for blob in server.files.values():
+            unzip(blob)
+        self.assertEqual(len(self.zips()), 2, "the local ZIPs must stay")
+
+    def test_queue_and_history_survive_a_restart_without_continuing(self):
+        self.configure(self.ftp(delay=3))
+        self.run_queue("cloud", self.second_game())
+        wait_for(lambda: self.queue()["items"][0]["state"] == "running", "the first game")
         self.restart()
-        self.assertEqual(api("/api/queue")["queue"], queue)
-        (entry,) = api("/api/history")["items"]
-        self.assertEqual((entry["title"], entry["target"], entry["auto"], entry["ok"]), (TITLE, "local", False, True))
+        queue = self.queue()
+        self.assertFalse(queue["running"])
+        self.assertEqual([i["state"] for i in queue["items"]], ["failed", "failed"])
+        self.assertIn("Interrupted", queue["items"][0]["note"])
+        self.assertEqual(self.post("/api/queue/retry", b""), {"ok": True})
+        self.assertEqual({state for _, _, state in self.queue_done()}, {"done"})
+        self.assertEqual(len(api("/api/history")["items"]), 2)
         self.assertEqual(self.post("/api/history/clear", b""), {"ok": True})
         self.assertEqual(api("/api/history")["items"], [])
 
-    def test_other_websites_cannot_write_the_queue_or_log(self):
-        for path in ("/api/queue", "/api/log", "/api/history/clear"):
-            self.assertIn("error", self.post(path, b'{"items":[]}', {}), path)
-        self.assertIsNone(api("/api/queue")["queue"])
+    def test_queue_tries_failed_uploads_once_more_at_the_end(self):
+        server = self.ftp(fail=4)   # three attempts, then one more in the second pass
+        self.configure(server)
+        self.run_queue("cloud")
+        self.assertEqual(self.queue_done(), [(TITLE, "cloud", "done")])
+        self.assertEqual(server.stores, 5)
 
-    def test_stopping_and_clearing_the_queue_is_shared(self):
-        self.assertEqual(api("/api/queue")["stop"], 0)
-        self.assertEqual(self.post("/api/queue/stop", b""), {"ok": True})
-        self.assertEqual(api("/api/queue")["stop"], 1)
+    def test_queue_does_not_wait_for_a_dead_server_with_every_game(self):
+        good = self.ftp()
+        dead = types.SimpleNamespace(port=1)
+        self.configure(good, dead)
+        games = [TITLE] + [f"PPSA{n:05d}" for n in range(2, 8)]
+        for game in games[1:]:
+            put(f"/user/home/{UID}/savedata_prospero/{game}/sdimg_A", os.urandom(1000))
+        self.run_queue("cloud", games)
+        self.assertEqual({state for _, _, state in self.queue_done()}, {"failed"})
+        self.assertEqual(len(good.files), 7, "the working server gets every game")
+        log = str(call("/api/log"))
+        self.assertEqual(log.count("attempt 1 of 3"), 2, "one full try per pass")
+        self.assertIn("passed over", log)
+
+    def test_a_silent_server_times_out(self):
+        silent = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(silent.close)
+        self.configure(types.SimpleNamespace(port=silent.getsockname()[1]))
+        job = self.backup("ftp")
+        self.assertFalse(job["last_ok"], job)
+        self.assertIn("greeting", job["last_error"])
+
+    def test_a_refused_login_is_not_repeated(self):
+        server = self.ftp()
+        server.refuse = True
+        self.configure(server)
+        self.assertIn("login failed", self.backup("ftp")["last_error"])
+        self.assertEqual(len(server.logins), 1)
+
+    def test_stop_and_clear(self):
+        self.configure(self.ftp(delay=2))
+        games = self.second_game()
+        self.run_queue("cloud", games)
+        self.assertIn("already running", self.run_queue("local")["error"])
+        wait_for(lambda: self.queue()["items"][0]["state"] == "running", "the first game")
+        self.post("/api/queue/stop", b"")
+        self.assertEqual([s for _, _, s in self.queue_done()], ["done", "cancelled"])
         self.post("/api/queue/stop?clear=1", b"")
-        self.assertEqual(api("/api/queue")["stop"], 2)
-        self.post("/api/queue/start", b"")
-        self.assertEqual(api("/api/queue")["stop"], 0)
-        self.assertIn("error", self.post("/api/queue/stop", b"", {}))
-        self.assertEqual(api("/api/queue")["stop"], 0)
+        self.assertEqual(self.queue()["items"], [])
+        self.assertEqual(self.run_queue("local"), {"ok": True})
+        self.assertEqual(self.queue_done(), [(TITLE, "local", "done")])
+
+    def test_queue_powers_off_only_when_everything_worked(self):
+        broken = self.ftp(fail=True)
+        self.configure(broken)
+        self.run_queue("local,cloud", power=1)
+        self.queue_done()
+        self.assertIn("Not powered off", self.queue()["message"])
+        self.assertEqual(self.shutdown_calls(), [])
+        broken.fail = False
+        self.run_queue("local,cloud", power=1)
+        wait_for(self.shutdown_calls, "the shutdown call")
+        self.assertEqual(self.shutdown_calls(), ["zeroed"])
+
+    def test_queue_refuses_bad_requests(self):
+        for body in (b"x", b"10000000\tlocal\t0\n../../etc\tx", b"10000000\tnowhere\t0\nPPSA00001\tx", b"10000000\tlocal\t0"):
+            self.assertIn("error", self.post("/api/queue/run", body), body)
+        self.assertEqual(self.queue()["items"], [])
+
+    def test_keep_last_deletes_only_older_backups_of_the_same_game(self):
+        config = {"enabled": True, "backup_targets": {"keep_last": 2, "local": {"enabled": True}}}
+        self.assertNotIn("error", api("/api/settings/cloud", config))
+        self.assertEqual(api("/api/settings/cloud")["config"]["backup_targets"]["keep_last"], 2)
+        folder = f"/data/garlic/backups/{TITLE}/all"
+        old = [f"2020010{n}-000000_{TITLE}_all_enc.zip" for n in (1, 2, 3)]
+        others = ["my own.zip", f"20200101-000000_{TITLE}_all_dec.zip", "notes.txt"]
+        for name in old + others:
+            put(f"{folder}/{name}", b"x")
+        self.assertTrue(self.backup("local")["last_ok"])
+        left = set(os.listdir(folder))
+        self.assertEqual(left & set(old), {old[2]})
+        self.assertLessEqual(set(others), left)
+        self.assertEqual(len(left), 5)
+
+    def test_a_nearly_full_drive_is_left_alone(self):
+        put("/data/test/no_space", b"")
+        self.configure()
+        job = self.backup("local")
+        self.assertFalse(job["last_ok"], job)
+        self.assertIn("Not enough free space", job["last_error"])
+        self.assertEqual(self.zips(), [])
+
+    def test_other_websites_cannot_change_the_queue_or_log(self):
+        for path in ("/api/queue/run", "/api/queue/stop", "/api/queue/retry", "/api/log", "/api/history/clear"):
+            self.assertIn("error", self.post(path, b"x", {}), path)
+        self.assertEqual(self.queue()["items"], [])
 
     def test_browser_messages_appear_in_the_shared_log(self):
         self.post("/api/log", b"first line 100%s\nsecond line")
@@ -894,6 +1004,13 @@ class BackendTest(unittest.TestCase):
         new = self.start()
         self.assertEqual(old.wait(timeout=30), 0)
         self.assertIsNone(new.poll())
+
+
+def load_tests(loader, tests, pattern):
+    """PM_SHARD=1/4 runs every fourth test; run.sh runs the shards side by side."""
+    part, parts = map(int, os.environ.get("PM_SHARD", "0/1").split("/"))
+    every = [test for group in tests for test in group]
+    return unittest.TestSuite(every[part::parts])
 
 
 if __name__ == "__main__":

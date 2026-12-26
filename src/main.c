@@ -13,6 +13,7 @@
  #include <errno.h>
  #include <ctype.h>
  #include <dirent.h>
+#include <sys/statvfs.h>
  #include <signal.h>
  #include <time.h>
  #include <sys/stat.h>
@@ -311,6 +312,7 @@
      cloud_file_target_t usb;
      int ftp_enabled;
      int drive_enabled;
+     int keep_last;       /* ZIPs kept per game in the two folders; 0 = all */
  } cloud_targets_config_t;
 
  typedef struct {
@@ -460,6 +462,8 @@
          cfg->targets.drive_enabled = (strcmp(cfg->provider, "google_drive") == 0);
          return;
      }
+     cfg->targets.keep_last = json_get_int_default(targets, "keep_last", 0);
+     if (cfg->targets.keep_last < 0 || cfg->targets.keep_last > 1000) cfg->targets.keep_last = 0;
      cfg->targets.local.enabled = json_get_object_bool_default(targets, "local", "enabled", cfg->targets.local.enabled);
      if (json_get_object_string(targets, "local", "path", cfg->targets.local.path, sizeof(cfg->targets.local.path)) != 0 &&
          json_get_object_string(targets, "local", "folder", cfg->targets.local.path, sizeof(cfg->targets.local.path)) != 0) {
@@ -763,6 +767,7 @@ static void cloud_default_config(cloud_config_t *cfg) {
          "    \"queue_for_browser_drive\": %s\n"
          "  },\n"
          "  \"backup_targets\": {\n"
+         "    \"keep_last\": %d,\n"
          "    \"local\": { \"enabled\": %s, \"path\": \"%s\" },\n"
          "    \"usb\": { \"enabled\": %s, \"path\": \"%s\" },\n"
          "    \"ftp\": { \"enabled\": %s },\n"
@@ -800,6 +805,7 @@ static void cloud_default_config(cloud_config_t *cfg) {
          cfg->auto_backup.settle_seconds,
          cfg->auto_backup.decrypted ? "true" : "false",
          cfg->auto_backup.queue_for_browser_drive ? "true" : "false",
+         cfg->targets.keep_last,
          cfg->targets.local.enabled ? "true" : "false", local_path,
          cfg->targets.usb.enabled ? "true" : "false", usb_path,
          cfg->targets.ftp_enabled ? "true" : "false",
@@ -924,6 +930,12 @@ static void cloud_default_config(cloud_config_t *cfg) {
      return 0;
  }
 
+/* How the last job of the queue ended. Kept apart, because an automatic backup
+ * may start before the queue has looked. */
+static struct { int done, ok; char error[512], failed[1024], note[192]; } g_job_result;
+static int g_job_queued;
+static char g_job_detail[512];   /* what went wrong, also when some destinations worked */
+
  static int cloud_reserve_job(const char *active,char *error,size_t cap) {
      pthread_mutex_lock(&g_cloud_mtx);
      if(g_cloud_state.running||garlic_lifecycle_stopping()){
@@ -936,6 +948,8 @@ static void cloud_default_config(cloud_config_t *cfg) {
      g_cloud_state.last_error[0] = 0;
      g_cloud_state.failed[0] = 0;
      g_cloud_state.note[0] = 0;
+     g_job_queued = 0;
+     g_job_detail[0] = 0;
      snprintf(g_cloud_state.active, sizeof(g_cloud_state.active), "%s", active ? active : "Cloud upload");
      pthread_mutex_unlock(&g_cloud_mtx);return 0;
  }
@@ -976,6 +990,15 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      } else {
          snprintf(g_cloud_state.last_error, sizeof(g_cloud_state.last_error), "%s",
                   message ? message : "Cloud upload failed");
+     }
+     if (g_job_queued) {
+         g_job_result.ok = ok;
+         snprintf(g_job_result.error, sizeof(g_job_result.error), "%s",
+                  g_job_detail[0] ? g_job_detail : ok ? "" : g_cloud_state.last_error);
+         snprintf(g_job_result.failed, sizeof(g_job_result.failed), "%s", g_cloud_state.failed);
+         snprintf(g_job_result.note, sizeof(g_job_result.note), "%s", g_cloud_state.note);
+         g_job_result.done = 1;
+         g_job_queued = 0;
      }
      if (remote && remote[0])
          snprintf(g_cloud_state.last_remote, sizeof(g_cloud_state.last_remote), "%s", remote);
@@ -1037,6 +1060,21 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      return 0;
  }
 
+#ifndef PM_CONNECT_TIMEOUT
+#define PM_CONNECT_TIMEOUT 5    /* seconds */
+#endif
+#ifndef PM_FTP_TIMEOUT
+#define PM_FTP_TIMEOUT 20       /* seconds without any answer or progress */
+#endif
+#define PM_FTP_STORE_TIMEOUT (PM_FTP_TIMEOUT * 6)  /* the server may write a large file first */
+
+/* Without this a server that goes quiet would hold a backup forever. */
+static void socket_timeout(int fd, int seconds) {
+    struct timeval tv = { .tv_sec = seconds, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
  static int tcp_connect_host(const char *host, int port, char *err, size_t err_sz) {
      if (!g_net_ready) {
          int nr = net_init_once();
@@ -1084,9 +1122,9 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
          fd_set wfds;
          FD_ZERO(&wfds);
          FD_SET(fd, &wfds);
-         struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+         struct timeval tv = { .tv_sec = PM_CONNECT_TIMEOUT, .tv_usec = 0 };
          if (select(fd + 1, NULL, &wfds, NULL, &tv) <= 0) {
-             snprintf(err, err_sz, "connect to %s:%d timed out after 30s", host, port);
+             snprintf(err, err_sz, "connect to %s:%d timed out after %ds", host, port, PM_CONNECT_TIMEOUT);
              close(fd);
              return -1;
          }
@@ -1185,10 +1223,11 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 
      ftp->ctrl = tcp_connect_host(cfg->host, cfg->port, err, err_sz);
      if (ftp->ctrl < 0) return -1;
+     socket_timeout(ftp->ctrl, PM_FTP_TIMEOUT);
 
      int code = ftp_read_response(ftp);
      if (code != 220) {
-         snprintf(err, err_sz, "FTP greeting failed: %.120s", ftp->last);
+         snprintf(err, err_sz, "FTP greeting failed: %.120s", ftp->last[0] ? ftp->last : "no answer");
          close(ftp->ctrl); ftp->ctrl = -1;
          return -1;
      }
@@ -1223,6 +1262,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  static void ftp_close(ftp_client_t *ftp) {
      if (ftp->ctrl >= 0) {
          char err[64];
+         socket_timeout(ftp->ctrl, 2);
          ftp_cmd(ftp, "QUIT", err, sizeof(err));
          close(ftp->ctrl);
          ftp->ctrl = -1;
@@ -1305,7 +1345,9 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
           strcmp(pasv_host, ftp->ctrl_host) != 0)) {
          data_host = ftp->ctrl_host;
      }
-     return tcp_connect_host(data_host, port, err, err_sz);
+     int data = tcp_connect_host(data_host, port, err, err_sz);
+     if (data >= 0) socket_timeout(data, PM_FTP_TIMEOUT);
+     return data;
  }
 
  static int ftp_begin_stor(ftp_client_t *ftp, const char *remote_name,
@@ -1330,7 +1372,13 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
 
  static int ftp_finish_stor(ftp_client_t *ftp, int data_sock, char *err, size_t err_sz) {
      close(data_sock);
+     socket_timeout(ftp->ctrl, PM_FTP_STORE_TIMEOUT);
      int code = ftp_read_response(ftp);
+     socket_timeout(ftp->ctrl, PM_FTP_TIMEOUT);
+     if (code < 0) {
+         snprintf(err, err_sz, "FTP server did not confirm the upload");
+         return -1;
+     }
      if (code != 226 && code != 250) {
          snprintf(err, err_sz, "FTP upload failed: %.120s", ftp->last);
          return -1;
@@ -3111,6 +3159,9 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
      return 0;
  }
 
+ #ifndef PM_DATA_SPARE
+#define PM_DATA_SPARE (512ULL << 20)
+#endif
  static uint32_t g_crc_table[256];
  static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
  static void crc32_init(void) {
@@ -3234,6 +3285,7 @@ static void cloud_set_step(int progress, const char *active, const char *remote)
  typedef struct {
      int is_title;
      int auto_job;
+     int queued;         /* started by the queue */
      save_entry_t save;
      char title_id[32];
     char user_id[16];
@@ -3310,6 +3362,21 @@ static int cloud_request_target(const char *url, char *out, size_t out_sz) {
      snprintf(out, out_sz, "%s/%s/%s", base, title_id, uid);
  }
 
+/* Filling the console's drive is unsafe, so some space always stays free. */
+static int space_for(const char *dir, uint64_t need, char *err, size_t err_sz) {
+    struct statvfs fs;
+    uint64_t spare = strncmp(dir, "/data", 5) ? 32ULL << 20 : PM_DATA_SPARE;
+    if (statvfs(dir, &fs) != 0) return 1;
+#ifdef PM_TEST_FAULTS
+    if (access("/data/test/no_space", F_OK) == 0) fs.f_bavail = 0;
+#endif
+    uint64_t left = (uint64_t)fs.f_bavail * (uint64_t)(fs.f_frsize ? fs.f_frsize : fs.f_bsize);
+    if (left >= need + spare) return 1;
+    snprintf(err, err_sz, "Not enough free space in %.60s: %llu MB free, %llu MB needed", dir,
+             (unsigned long long)(left >> 20), (unsigned long long)((need + spare) >> 20));
+    return 0;
+}
+
 static uint32_t zip_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint16_t zip_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 
@@ -3375,6 +3442,11 @@ static int cloud_stage_zip_file(const char *filename, const zip_file_t *files, i
         close(fd);
         unlink(tmp_path);
         snprintf(err, err_sz, "These saves are over 4 GB, too large for one ZIP");
+        return -1;
+    }
+    if (!space_for(BACKUP_TMP_DIR, total, err, err_sz)) {
+        close(fd);
+        unlink(tmp_path);
         return -1;
     }
 
@@ -3449,7 +3521,8 @@ static int cloud_copy_file_atomic(const char *src, const char *dst, char *err, s
 
 static int cloud_copy_staged_zip_target(const char *stage_path, const char *base_path,
                                         const char *title_id, const char *user_id,
-                                        const char *filename, char *out_path, size_t out_path_sz,
+                                        const char *filename, int move,
+                                        char *out_path, size_t out_path_sz,
                                         char *err, size_t err_sz) {
     if (!base_path || !base_path[0]) {
         snprintf(err, err_sz, "Backup folder is not configured");
@@ -3460,10 +3533,48 @@ static int cloud_copy_staged_zip_target(const char *stage_path, const char *base
     recursive_mkdir(dir);
     char final_path[MAX_PATH_LEN];
     snprintf(final_path, sizeof(final_path), "%s/%s", dir, filename);
-    if (cloud_copy_file_atomic(stage_path, final_path, err, err_sz) < 0) return -1;
+    /* Already checked, so moving it is enough when nothing else needs it. */
+    if (move && rename(stage_path, final_path) == 0) {
+        chmod(final_path, 0777);
+    } else {
+        struct stat st;
+        if (stat(stage_path, &st) == 0 && !space_for(dir, (uint64_t)st.st_size, err, err_sz)) return -1;
+        if (cloud_copy_file_atomic(stage_path, final_path, err, err_sz) < 0) return -1;
+    }
     if (out_path && out_path_sz)
         snprintf(out_path, out_path_sz, "%s", final_path);
     return 0;
+}
+
+static int newest_first(const void *a, const void *b) {
+    return strcmp(*(char *const *)b, *(char *const *)a);
+}
+
+/* Deletes older ZIPs of the same game or save next to the one just written.
+ * Only names PManager makes itself (YYYYMMDD-HHMMSS_...) are ever touched. */
+static void prune_backups(const char *newest, int keep) {
+    char dir[MAX_PATH_LEN], path[MAX_PATH_LEN + 300], *old[1024];
+    snprintf(dir, sizeof(dir), "%s", newest);
+    char *name = strrchr(dir, '/');
+    if (keep <= 0 || !name) return;
+    *name++ = 0;
+    if (strlen(name) < 17) return;
+    int count = 0;
+    DIR *d = opendir(dir);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        const char *n = e->d_name;
+        int ours = strlen(n) > 16 && !strcmp(n + 15, name + 15) && strcmp(n, name);
+        for (int i = 0; ours && i < 15; i++) ours = i == 8 ? n[i] == '-' : isdigit((unsigned char)n[i]) != 0;
+        if (ours && count < 1024 && (old[count] = strdup(n))) count++;
+    }
+    if (d) closedir(d);
+    qsort(old, (size_t)count, sizeof(old[0]), newest_first);
+    for (int i = 0; i < count; i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, old[i]);
+        if (i >= keep - 1 && unlink(path) == 0)
+            logprintf("[PManager] Deleted old backup %s (keeping the last %d)", path, keep);
+        free(old[i]);
+    }
 }
 
 static int cloud_queue_staged_zip(const char *stage_path, const char *filename,
@@ -4008,7 +4119,7 @@ static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_
 #define CLOUD_PENDING_DIR "/data/garlic/pending"
 #define PM_ATTEMPTS 3
 #ifndef PM_RETRY_DELAY
-#define PM_RETRY_DELAY 5      /* seconds; the second wait is twice as long */
+#define PM_RETRY_DELAY 2      /* seconds; doubles after every attempt */
 #endif
 #ifndef PM_PENDING_DELAY
 #define PM_PENDING_DELAY 300
@@ -4069,10 +4180,12 @@ static void cloud_pending_save(const char *title_id, const char *what) {
  }
 
 static time_t g_pending_checked;
+static atomic_int g_pending_misses; /* each miss doubles the wait, up to 16 times */
 
 /* Starts the longest-waiting failed backup, unless its game is running. */
 static void cloud_retry_pending(const char *running) {
-    if (time(NULL) - g_pending_checked < PM_PENDING_DELAY) return;
+    int misses = atomic_load(&g_pending_misses);
+    if (time(NULL) - g_pending_checked < (time_t)PM_PENDING_DELAY << (misses > 4 ? 4 : misses)) return;
     pthread_mutex_lock(&g_cloud_mtx);
     int busy = g_cloud_state.running;
     pthread_mutex_unlock(&g_cloud_mtx);
@@ -4231,6 +4344,40 @@ static void cloud_retry_pending(const char *running) {
      pthread_attr_destroy(&attr);
  }
 
+/* Servers that did not answer. The queue passes them over for a while instead of
+ * waiting for the same timeouts with every game. */
+#define PM_DOWN_SECONDS 60
+static struct { char id[512]; time_t until; } g_down[CLOUD_MAX_FTP];
+static pthread_mutex_t g_down_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void server_down_reset(void) {
+    pthread_mutex_lock(&g_down_mtx);
+    memset(g_down, 0, sizeof(g_down));
+    pthread_mutex_unlock(&g_down_mtx);
+}
+
+static int server_is_down(const char *id) {
+    int down = 0;
+    pthread_mutex_lock(&g_down_mtx);
+    for (int i = 0; i < CLOUD_MAX_FTP; i++) down |= g_down[i].until > time(NULL) && !strcmp(g_down[i].id, id);
+    pthread_mutex_unlock(&g_down_mtx);
+    return down;
+}
+
+static void server_mark_down(const char *id, const char *why) {
+    if (!strstr(why, "connect to ") && !strstr(why, "Cannot resolve") && !strstr(why, "greeting")) return;
+    pthread_mutex_lock(&g_down_mtx);
+    int slot = 0;
+    for (int i = 0; i < CLOUD_MAX_FTP; i++) {
+        if (!strcmp(g_down[i].id, id)) { slot = i; break; }
+        if (g_down[i].until < g_down[slot].until) slot = i;
+    }
+    snprintf(g_down[slot].id, sizeof(g_down[slot].id), "%s", id);
+    g_down[slot].until = time(NULL) + PM_DOWN_SECONDS;
+    pthread_mutex_unlock(&g_down_mtx);
+    logprintf("[PManager] %s does not answer: the queue passes it over for %d s", id, PM_DOWN_SECONDS);
+}
+
 /* Returns non-zero when there will be no further attempt. */
 static int cloud_retry_wait(int attempt, const char *where, const char *title, const char *why) {
     int code = errno;
@@ -4238,17 +4385,19 @@ static int cloud_retry_wait(int attempt, const char *where, const char *title, c
               title, where, attempt, PM_ATTEMPTS, why && why[0] ? why : "no reason given",
               code, code ? strerror(code) : "none");
     if (attempt >= PM_ATTEMPTS) return 1;
+    /* Trying again cannot help with these. */
+    if (why && (strstr(why, "login failed") || strstr(why, "Not enough free space"))) return 1;
     char msg[128];
     snprintf(msg, sizeof(msg), "%.60s failed, attempt %d of %d soon", where, attempt + 1, PM_ATTEMPTS);
     cloud_set_step(30, msg, NULL);
-    return garlic_lifecycle_pause((unsigned)(PM_RETRY_DELAY * attempt)) != 0;
+    return garlic_lifecycle_pause((unsigned)PM_RETRY_DELAY << (attempt - 1)) != 0;
 }
 
 static void home_send_json(int sock, const char *body, size_t len);
 void http_json(int sock, const char *json);
 /* ── Shared queue and history ───────────────────────────────────
  * Kept on the PS5 so every browser sees the same, also after a restart. */
-#define QUEUE_FILE    "/data/garlic/queue.json"
+#define QUEUE_FILE    "/data/garlic/queue.txt"
 #define HISTORY_FILE  "/data/garlic/history.jsonl"
 #define HISTORY_KEEP  200
 
@@ -4709,7 +4858,7 @@ typedef struct {
     const char *stage_path, *base_path, *title, *user, *name;
     cloud_config_t *cfg;         /* FTP only: a copy with this server selected */
     atomic_int *finished;
-    int total, ok, started;
+    int total, ok, started, move, queued;
     pthread_t thread;
     char id_buf[512], remote_dir[768], path[MAX_PATH_LEN], err[256];
 } upload_task_t;
@@ -4718,13 +4867,18 @@ static void *upload_task(void *arg) {
     upload_task_t *t = arg;
     char *iobuf = t->ftp ? malloc(BUF_SIZE) : NULL;
     const char *where = t->ftp ? t->cfg->ftp.host : t->label;
-    for (int attempt = 1;; attempt++) {
+    int skip = t->ftp && t->queued && server_is_down(t->id);
+    if (skip) {
+        snprintf(t->err, sizeof(t->err), "Passed over: the server did not answer a moment ago");
+        logprintf("[PManager] Upload of %s to FTP %s passed over: no answer a moment ago", t->title, where);
+    }
+    for (int attempt = 1; !skip; attempt++) {
         t->err[0] = 0;
         errno = 0;
         logprintf("[PManager] Upload of %s to %s (%s) started, attempt %d", t->title, t->ftp ? "FTP" : t->label,
                   t->ftp ? t->cfg->ftp.host : t->base_path, attempt);
         if (!t->ftp)
-            t->ok = cloud_copy_staged_zip_target(t->stage_path, t->base_path, t->title, t->user, t->name,
+            t->ok = cloud_copy_staged_zip_target(t->stage_path, t->base_path, t->title, t->user, t->name, t->move,
                                                  t->path, sizeof(t->path), t->err, sizeof(t->err)) == 0;
         else if (!iobuf)
             snprintf(t->err, sizeof(t->err), "Out of memory");
@@ -4734,6 +4888,7 @@ static void *upload_task(void *arg) {
         if (t->ok || cloud_retry_wait(attempt, where, t->title, t->err)) break;
     }
     free(iobuf);
+    if (t->ftp && !t->ok && !skip) server_mark_down(t->id, t->err);
     int done = atomic_fetch_add(t->finished, 1) + 1;
     char step[128];
     if (t->ftp) snprintf(step, sizeof(step), "FTP backup to %.60s %s (%d/%d)", where, t->ok ? "done" : "failed", done, t->total);
@@ -4742,7 +4897,7 @@ static void *upload_task(void *arg) {
     if (t->ok && t->ftp) logprintf("[PManager] Upload of %s to FTP %s done: %s/%s", t->title, where, t->remote_dir, t->name);
     else if (t->ok) logprintf("[PManager] Upload of %s to %s done: %s", t->title, t->label, t->path);
     else logprintf("[PManager] Upload of %s: %s: %s", t->title, step, t->err);
-    notify("PManager: %s", step);
+    if (!t->queued) notify("PManager: %s", step);
     return NULL;
 }
 
@@ -4948,8 +5103,8 @@ static void *upload_task(void *arg) {
             cloud_set_step(27, "Checking for changes", remote_full);
             fingerprint = us_fingerprint(upload_files, upload_nfiles, iobuf);
         }
+        snprintf(key_local, sizeof(key_local), "local:%s\t%s", cfg.targets.local.path, subject);
         if (cfg.targets.local.enabled) {
-            snprintf(key_local, sizeof(key_local), "local:%s\t%s", cfg.targets.local.path, subject);
             unchanged += skip_local = us_file_there(key_local, fingerprint);
         }
         if (cfg.targets.usb.enabled) {
@@ -4959,15 +5114,31 @@ static void *upload_task(void *arg) {
         for (int f = 0; cfg.targets.ftp_enabled && f < cfg.ftp_count; f++) {
             snprintf(key_ftp[f], sizeof(key_ftp[f]), "ftp:%s:%d:%s:%s\t%s", cfg.ftps[f].host,
                      cfg.ftps[f].port, cfg.ftps[f].user, cfg.ftps[f].remote_path, subject);
+            char id[512];
+            snprintf(id, sizeof(id), "ftp:%s:%d:%s", cfg.ftps[f].host, cfg.ftps[f].port, cfg.ftps[f].user);
+            if (job->queued && server_is_down(id)) continue;
             unchanged += skip_ftp[f] = us_ftp_there(&cfg.ftps[f], key_ftp[f], fingerprint);
         }
-        int need_zip = unchanged < target_total;
+        int need_zip = unchanged < target_total, borrowed = 0;
+        /* The PS5 folder may already hold this very backup: send that ZIP. */
+        if (need_zip) {
+            char have[1200], why[256];
+            struct stat st;
+            if (us_file_there(key_local, fingerprint) && us_lookup(key_local, fingerprint, have, sizeof(have))
+                && stat(have, &st) == 0 && zip_verify(have, upload_nfiles, iobuf, why, sizeof(why)) == 0) {
+                borrowed = 1;
+                snprintf(stage_path, sizeof(stage_path), "%s", have);
+                snprintf(remote_name, sizeof(remote_name), "%s", strrchr(have, '/') + 1);
+                snprintf(remote_full, sizeof(remote_full), "%s/%s", remote_dir, remote_name);
+                logprintf("[PManager] %s: using the ZIP already in the PS5 folder", target_title);
+            }
+        }
 
         if (target_total <= 0) {
             snprintf(err, sizeof(err), "%s", usb_missing ? "No USB drive has a file called save-here"
                                                            : "No backup targets are enabled");
             ret = -1;
-        } else if (need_zip) {
+        } else if (need_zip && !borrowed) {
             cloud_set_step(30, "Packaging backup ZIP", remote_full);
             logprintf("[PManager] Packaging %d file(s) into %s", upload_nfiles, remote_name);
             time_t packaging_started = time(NULL);
@@ -5034,6 +5205,8 @@ static void *upload_task(void *arg) {
             upload_task_t *t = &tasks[k];
             t->stage_path = stage_path; t->title = target_title; t->user = target_user;
             t->name = remote_name; t->finished = &finished; t->total = target_total;
+            t->queued = job->queued;
+            t->move = ntasks == 1 && !borrowed && !drive_queue_enabled;
         }
         if (ntasks > 1) cloud_set_step(35, "Uploading to all destinations", remote_full);
         for (int k = 0; k < ntasks; k++) {
@@ -5071,6 +5244,7 @@ static void *upload_task(void *arg) {
                     if (!strcmp(id, t->id) && !strcmp(cfg.ftps[f].remote_path, t->cfg->ftp.remote_path)) key = key_ftp[f];
                 }
                 if (key) us_record(key, fingerprint, remote);
+                if (!t->ftp) prune_backups(t->path, cfg.targets.keep_last);
                 snprintf(remote_full, sizeof(remote_full), "%s", remote);
             } else {
                 fail_count++;
@@ -5119,7 +5293,7 @@ static void *upload_task(void *arg) {
             ret = -1;
             if (!err[0]) snprintf(err, sizeof(err), "All backup targets failed");
         }
-        if (stage_path[0]) unlink(stage_path);
+        if (stage_path[0] && !borrowed) unlink(stage_path);
     }
 
      if (path_copies) {
@@ -5135,7 +5309,9 @@ static void *upload_task(void *arg) {
      if (strstr(err, "No system saves found")) failed[0] = 0;
      pthread_mutex_lock(&g_cloud_mtx);
      snprintf(g_cloud_state.failed, sizeof(g_cloud_state.failed), "%s", strcmp(failed, "*") ? failed : "");
+     snprintf(g_job_detail, sizeof(g_job_detail), "%s", err);
      pthread_mutex_unlock(&g_cloud_mtx);
+     if (job->auto_job) atomic_store(&g_pending_misses, failed[0] ? atomic_load(&g_pending_misses) + 1 : 0);
      if (job->auto_job && job->is_title &&
          (failed[0] || atomic_load(&g_missed_count) == missed_before))
          cloud_pending_save(job->title_id, failed);
@@ -5144,14 +5320,16 @@ static void *upload_task(void *arg) {
                  ret == 0, final_success_count, final_target_count, ret == 0 ? "" : err);
      if (ret == 0) {
          logprintf("[PManager] Cloud upload complete: %s\n", remote_full);
-        if (final_target_count > 0)
+        if (job->queued) { /* the queue tells once, at the end */ }
+        else if (final_target_count > 0)
             notify("PManager: backup %d/%d done", final_success_count, final_target_count);
         else
             notify("PManager: cloud backup complete");
          cloud_set_done(1, NULL, remote_full);
      } else {
          logprintf("[PManager] Cloud upload failed: %s\n", err);
-        if (final_target_count > 0)
+        if (job->queued) { /* the queue tells once, at the end */ }
+        else if (final_target_count > 0)
             notify("PManager: backup %d/%d done", final_success_count, final_target_count);
         else
             notify("PManager: cloud backup failed");
@@ -5168,6 +5346,10 @@ static void *upload_task(void *arg) {
      else
          snprintf(active, sizeof(active), "Uploading %s/%s", job->save.title_id, job->save.save_name);
      if(cloud_reserve_job(active,err,err_sz)<0)return -1;
+     pthread_mutex_lock(&g_cloud_mtx);
+     g_job_queued = job->queued;
+     if (job->queued) memset(&g_job_result, 0, sizeof(g_job_result));
+     pthread_mutex_unlock(&g_cloud_mtx);
 
      pthread_t tid;
      pthread_attr_t attr;
@@ -5612,27 +5794,8 @@ static int pm_request(const char *req) {
     return strcasestr(req, "\r\nX-PManager-Request: 1") != NULL;
 }
 
-static void queue_send(int sock) {
-    size_t len = 0;
-    char *text = read_small_file(QUEUE_FILE, &len);
-    struct stat st;
-    long long age = stat(QUEUE_FILE, &st) == 0 ? (long long)(time(NULL) - st.st_mtime) : 0;
-    char title[128];
-    pthread_mutex_lock(&g_history_mtx);
-    json_escape(g_now_title, title, sizeof(title));
-    int automatic = g_now_auto;
-    pthread_mutex_unlock(&g_history_mtx);
-    size_t cap = len + 512;
-    char *json = malloc(cap);
-    if (json) {
-        int n = snprintf(json, cap, "{\"stop\":%d,\"job\":{\"title\":\"%s\",\"auto\":%s},\"age\":%lld,\"queue\":%s}",
-                         atomic_load(&g_queue_stop), title, automatic ? "true" : "false", age < 0 ? 0 : age,
-                         text && text[0] == '{' ? text : "null");
-        home_send_json(sock, json, (size_t)n);
-    }
-    free(json);
-    free(text);
-}
+static void queue_send(int sock);
+static void queue_post(int sock, const char *url, char *body);
 
 static void history_send(int sock) {
     size_t len = 0;
@@ -5653,7 +5816,7 @@ static void history_send(int sock) {
     free(text);
 }
 
-/* POST /api/queue stores the browser's queue; POST /api/log adds its messages. */
+/* POST /api/queue/... changes the queue; POST /api/log adds the browser's messages. */
 static void shared_post(int sock, const char *url, char *iobuf, char *req, int n) {
     char *body = NULL;
     size_t len = 0;
@@ -5666,27 +5829,14 @@ static void shared_post(int sock, const char *url, char *iobuf, char *req, int n
         http_json(sock, "{\"ok\":true}");
         return;
     }
-    if (!strcmp(url, "/api/queue/start")) {
-        atomic_store(&g_queue_stop, 0);
-        http_json(sock, "{\"ok\":true}");
+    const char *length = strcasestr(req, "\r\nContent-Length:");
+    if (!length || !strtoul(length + 17, NULL, 10)) {
+        char none[1] = {0};   /* stopping, clearing and retrying all need no body */
+        if (strcmp(url, "/api/log")) queue_post(sock, url, none);
+        else http_json(sock, "{\"ok\":true}");
         return;
     }
-    if (!strcmp(url, "/api/queue/stop") || !strcmp(url, "/api/queue/stop?clear=1")) {
-        int clear = strchr(url, '?') != NULL;
-        atomic_store(&g_queue_stop, clear ? 2 : 1);
-        /* Clearing also forgets the automatic backups waiting to be repeated. */
-        DIR *dir = clear ? opendir(CLOUD_PENDING_DIR) : NULL;
-        for (struct dirent *e; dir && (e = readdir(dir));) {
-            char path[MAX_PATH_LEN];
-            snprintf(path, sizeof(path), CLOUD_PENDING_DIR "/%s", e->d_name);
-            if (e->d_name[0] != '.') unlink(path);
-        }
-        if (dir) closedir(dir);
-        logprintf("[PManager] Queue %s", clear ? "cleared" : "stop asked: the current game finishes first");
-        http_json(sock, "{\"ok\":true}");
-        return;
-    }
-    if (read_request_body(sock, req, n, iobuf, &body, &len, err, sizeof(err)) < 0 || len > 256 * 1024) {
+    if (read_request_body(sock, req, n, iobuf, &body, &len, err, sizeof(err)) < 0) {
         http_json(sock, "{\"error\":\"Invalid request\"}");
         free(body);
         return;
@@ -5695,13 +5845,9 @@ static void shared_post(int sock, const char *url, char *iobuf, char *req, int n
         for (char *save = NULL, *line = strtok_r(body, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
             logprintf("[browser] %s", line);
     } else {
-        mkdir("/data/garlic", 0777);
-        FILE *f = body[0] == '{' ? fopen(QUEUE_FILE ".tmp", "w") : NULL;
-        if (!f || fwrite(body, 1, len, f) != len || fclose(f) != 0 || rename(QUEUE_FILE ".tmp", QUEUE_FILE) != 0) {
-            http_json(sock, "{\"error\":\"Cannot save the queue\"}");
-            free(body);
-            return;
-        }
+        queue_post(sock, url, body);
+        free(body);
+        return;
     }
     http_json(sock, "{\"ok\":true}");
     free(body);
@@ -6119,22 +6265,18 @@ static void *power_off_thread(void *arg) {
     return NULL;
 }
 
-static void power_off(int sock, const char *req) {
+/* Returns 0 when the shutdown is on its way. */
+static int power_off_start(char *why, size_t cap) {
     char err[128];
-    if (!strcasestr(req, "\r\nX-PManager-Request: 1")) {
-        http_json(sock, "{\"error\":\"Request refused\"}");
-        return;
-    }
     if (garlic_transfer_busy(&g_transfer)) {
-        http_json(sock, "{\"error\":\"A transfer is running. Wait for it to finish or cancel it first\"}");
-        return;
+        snprintf(why, cap, "A transfer is running. Wait for it to finish or cancel it first");
+        return -1;
     }
     /* Holding the backup slot keeps a new backup from starting meanwhile. */
     if (cloud_reserve_job("Powering off", err, sizeof(err)) < 0) {
-        http_json(sock, atomic_load(&g_power_state) == 1
-            ? "{\"error\":\"The PS5 is already powering off\"}"
-            : "{\"error\":\"A backup is running. Wait for it to finish first\"}");
-        return;
+        snprintf(why, cap, "%s", atomic_load(&g_power_state) == 1 ? "The PS5 is already powering off"
+                                 : "A backup is running. Wait for it to finish first");
+        return -1;
     }
     int free_now = 0;
     for (int i = 0; i < 20 && !(free_now = !pthread_mutex_trylock(&g_mtx)); i++) usleep(100 * 1000);
@@ -6142,12 +6284,402 @@ static void power_off(int sock, const char *req) {
     atomic_store(&g_power_state, 1);
     pthread_t thread;
     if (!free_now || pthread_create(&thread, NULL, power_off_thread, NULL) != 0) {
-        power_failed("PManager is busy with a save. Try again when it has finished");
-        http_json(sock, "{\"error\":\"PManager is busy with a save. Try again when it has finished\"}");
-        return;
+        snprintf(why, cap, "PManager is busy with a save. Try again when it has finished");
+        power_failed(why);
+        return -1;
     }
     pthread_detach(thread);
-    http_json(sock, "{\"ok\":true}");
+    return 0;
+}
+
+static void power_off(int sock, const char *req) {
+    char why[160], json[200];
+    if (!pm_request(req)) {
+        http_json(sock, "{\"error\":\"Request refused\"}");
+    } else if (power_off_start(why, sizeof(why)) == 0) {
+        http_json(sock, "{\"ok\":true}");
+    } else {
+        snprintf(json, sizeof(json), "{\"error\":\"%s\"}", why);
+        http_json(sock, json);
+    }
+}
+
+/* ── Backup queue ────────────────────────────────────────────────
+ * Runs on the PS5, so closing the browser does not stop it. One game at a time:
+ * first every game into the PS5 folder, then from there to USB and FTP. After a
+ * crash or restart it is shown as interrupted and never continues by itself, so
+ * it cannot bring the console into a loop. */
+#define QUEUE_MAX 3000
+#ifndef PM_SECOND_PASS
+#define PM_SECOND_PASS 15   /* seconds before failed uploads get one more chance */
+#endif
+typedef struct {
+    char uid[16], id[32], dest[8], state[12], name[128], note[256], only[1024];
+    int pct;
+} queue_item_t;
+
+static pthread_mutex_t g_queue_mtx = PTHREAD_MUTEX_INITIALIZER;
+static queue_item_t *g_queue;
+static int g_queue_count, g_queue_running, g_queue_power;
+static char g_queue_message[256];
+
+static void queue_text(char *out, size_t cap, const char *in) {
+    snprintf(out, cap, "%s", in);
+    for (char *p = out; *p; p++) if ((unsigned char)*p < 32) *p = ' ';
+}
+
+/* The functions below that end in _locked need g_queue_mtx. */
+static void queue_save_locked(void) {
+    FILE *f = fopen(QUEUE_FILE ".tmp", "w");
+    if (!f) return;
+    for (int i = 0; i < g_queue_count; i++) {
+        queue_item_t *q = &g_queue[i];
+        char only[1024];
+        snprintf(only, sizeof(only), "%s", q->only);
+        for (char *p = only; *p; p++) if (*p == '\n') *p = '|';
+        fprintf(f, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", q->uid, q->id, q->dest, q->state, only, q->note, q->name);
+    }
+    if (fclose(f) == 0) rename(QUEUE_FILE ".tmp", QUEUE_FILE);
+}
+
+/* Splits at tabs; returns the number of fields. */
+static int queue_fields(char *line, char **out, int max) {
+    int n = 0;
+    while (line && n < max) {
+        out[n++] = line;
+        line = strchr(line, '\t');
+        if (line) *line++ = 0;
+    }
+    return n;
+}
+
+static void queue_load(void) {
+    unlink("/data/garlic/queue.json");   /* up to v2.0.9.17 */
+    FILE *f = fopen(QUEUE_FILE, "r");
+    char line[2048], *v[7];
+    if (!f) return;
+    pthread_mutex_lock(&g_queue_mtx);
+    g_queue = calloc(QUEUE_MAX, sizeof(*g_queue));
+    while (g_queue && g_queue_count < QUEUE_MAX && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\n")] = 0;
+        if (queue_fields(line, v, 7) != 7) continue;
+        queue_item_t *q = &g_queue[g_queue_count++];
+        snprintf(q->uid, sizeof(q->uid), "%s", v[0]);
+        snprintf(q->id, sizeof(q->id), "%s", v[1]);
+        snprintf(q->dest, sizeof(q->dest), "%s", v[2]);
+        snprintf(q->state, sizeof(q->state), "%s", v[3]);
+        snprintf(q->only, sizeof(q->only), "%s", v[4]);
+        snprintf(q->note, sizeof(q->note), "%s", v[5]);
+        snprintf(q->name, sizeof(q->name), "%s", v[6]);
+        for (char *p = q->only; *p; p++) if (*p == '|') *p = '\n';
+        if (!strcmp(q->state, "waiting") || !strcmp(q->state, "running")) {
+            strcpy(q->state, "failed");
+            strcpy(q->note, "Interrupted: PManager or the PS5 stopped");
+        }
+        q->pct = strcmp(q->state, "done") ? 0 : 100;
+    }
+    pthread_mutex_unlock(&g_queue_mtx);
+    fclose(f);
+}
+
+static int queue_count_locked(const char *state) {
+    int n = 0;
+    for (int i = 0; i < g_queue_count; i++) n += !strcmp(g_queue[i].state, state);
+    return n;
+}
+
+/* Marks the next game as running and fills in its job. 0 when nothing waits. */
+static int queue_next_locked(cloud_job_args_t *job) {
+    queue_item_t *first = NULL;
+    for (int i = 0; i < g_queue_count; i++) {
+        queue_item_t *q = &g_queue[i];
+        if (strcmp(q->state, "waiting")) continue;
+        if (!first) {
+            first = q;
+            job->is_title = job->queued = 1;
+            snprintf(job->title_id, sizeof(job->title_id), "%s", q->id);
+            snprintf(job->user_id, sizeof(job->user_id), "%s", q->uid);
+            snprintf(job->only, sizeof(job->only), "%s", q->only);
+        } else if (first->only[0] || q->only[0] || strcmp(first->id, q->id) || strcmp(first->uid, q->uid)
+                   || !strcmp(first->dest, "local") != !strcmp(q->dest, "local")) {
+            continue;
+        }
+        size_t used = strlen(job->target);
+        snprintf(job->target + used, sizeof(job->target) - used, "%s%s", used ? "," : "",
+                 !strcmp(q->dest, "cloud") ? "ftp" : q->dest);
+        strcpy(q->state, "running");
+        q->note[0] = 0;
+        q->pct = 0;
+    }
+    return first != NULL;
+}
+
+/* Gives every running item its part of the result. */
+static void queue_finish_locked(int ok, const char *error, const char *failed, const char *note) {
+    for (int i = 0; i < g_queue_count; i++) {
+        queue_item_t *q = &g_queue[i];
+        if (strcmp(q->state, "running")) continue;
+        char mine[1024] = {0}, copy[1024], *save = NULL;
+        snprintf(copy, sizeof(copy), "%s", failed);
+        for (char *id = strtok_r(copy, "\n", &save); id; id = strtok_r(NULL, "\n", &save))
+            if (!strcmp(q->dest, "cloud") ? !strncmp(id, "ftp:", 4) : !strcmp(id, q->dest))
+                cloud_list_add(mine, sizeof(mine), id);
+        int bad = failed[0] ? mine[0] != 0 : !ok;
+        strcpy(q->state, bad ? "failed" : "done");
+        queue_text(q->note, sizeof(q->note), bad ? (error[0] ? error : "Backup failed") : note);
+        if (mine[0] || !bad) snprintf(q->only, sizeof(q->only), "%s", mine);
+        q->pct = bad ? 0 : 100;
+    }
+    queue_save_locked();
+}
+
+static void queue_progress(int pct, const char *note) {
+    pthread_mutex_lock(&g_queue_mtx);
+    for (int i = 0; i < g_queue_count; i++) {
+        if (strcmp(g_queue[i].state, "running")) continue;
+        if (pct > g_queue[i].pct) g_queue[i].pct = pct;
+        snprintf(g_queue[i].note, sizeof(g_queue[i].note), "%s", note);
+    }
+    pthread_mutex_unlock(&g_queue_mtx);
+}
+
+/* Runs one job and waits for it. -1 when PManager is stopping. */
+static int queue_run_job(const cloud_job_args_t *wanted) {
+    char err[256] = {0}, open_title[32];
+    for (int tries = 0;;) {
+        cloud_job_args_t *job = malloc(sizeof(*job));
+        if (job) {
+            *job = *wanted;
+            if (cloud_start_job(job, err, sizeof(err)) == 0) break;
+            free(job);
+        } else snprintf(err, sizeof(err), "Out of memory");
+        if (garlic_lifecycle_pause(1)) return -1;
+        pthread_mutex_lock(&g_cloud_mtx);
+        int busy = g_cloud_state.running;
+        pthread_mutex_unlock(&g_cloud_mtx);
+        if (busy && !atomic_load(&g_queue_stop)) queue_progress(0, "Waiting for another backup to finish");
+        else if (busy || ++tries >= 3) {
+            pthread_mutex_lock(&g_queue_mtx);
+            queue_finish_locked(0, busy ? "Queue stopped" : err, "", "");
+            pthread_mutex_unlock(&g_queue_mtx);
+            return 0;
+        }
+    }
+    int open = auto_get_running_title(open_title, sizeof(open_title), NULL) && !strcmp(open_title, wanted->title_id);
+    for (;;) {
+        usleep(200 * 1000);
+        pthread_mutex_lock(&g_cloud_mtx);
+        int done = g_job_result.done, pct = g_cloud_state.progress;
+        __typeof__(g_job_result) result = g_job_result;
+        char step[128];
+        snprintf(step, sizeof(step), "%.120s", g_cloud_state.active);
+        pthread_mutex_unlock(&g_cloud_mtx);
+        if (done) {
+            pthread_mutex_lock(&g_queue_mtx);
+            queue_finish_locked(result.ok, result.error, result.failed,
+                                open ? "This game was open, so its latest progress may be missing" : result.note);
+            pthread_mutex_unlock(&g_queue_mtx);
+            return 0;
+        }
+        queue_progress(pct > 99 ? 99 : pct, step);
+    }
+}
+
+static void *queue_thread(void *arg) {
+    (void)arg;
+    int second_pass = 0;
+    time_t started = time(NULL);
+    for (;;) {
+        cloud_job_args_t job;
+        memset(&job, 0, sizeof(job));
+        pthread_mutex_lock(&g_queue_mtx);
+        int stop = atomic_load(&g_queue_stop);
+        if (stop) {
+            for (int i = 0; i < g_queue_count; i++) {
+                if (strcmp(g_queue[i].state, "waiting")) continue;
+                strcpy(g_queue[i].state, "cancelled");
+                strcpy(g_queue[i].note, "Queue stopped");
+            }
+            if (stop == 2) g_queue_count = 0;
+        }
+        int more = !stop && queue_next_locked(&job), again = 0;
+        if (!more && !stop && !second_pass)
+            for (int i = 0; i < g_queue_count; i++)
+                again += !strcmp(g_queue[i].state, "failed") && g_queue[i].only[0] && strcmp(g_queue[i].dest, "local");
+        if (!more && !again) break;      /* keeps the lock */
+        queue_save_locked();
+        pthread_mutex_unlock(&g_queue_mtx);
+        if (more) {
+            if (queue_run_job(&job) < 0) return NULL;
+            continue;
+        }
+        second_pass = 1;
+        logprintf("[PManager] Queue: %d backup(s) failed, trying them once more in %d s", again, PM_SECOND_PASS);
+        for (int i = 0; i < PM_SECOND_PASS && !atomic_load(&g_queue_stop); i++)
+            if (garlic_lifecycle_pause(1)) return NULL;
+        if (atomic_load(&g_queue_stop)) continue;
+        server_down_reset();
+        pthread_mutex_lock(&g_queue_mtx);
+        for (int i = 0; i < g_queue_count; i++)
+            if (!strcmp(g_queue[i].state, "failed") && g_queue[i].only[0] && strcmp(g_queue[i].dest, "local"))
+                strcpy(g_queue[i].state, "waiting");
+        pthread_mutex_unlock(&g_queue_mtx);
+    }
+    int done = queue_count_locked("done"), failed = queue_count_locked("failed");
+    int stopped = atomic_load(&g_queue_stop), power = g_queue_power && !stopped;
+    g_queue_message[0] = 0;
+    if (power && (failed || !done))
+        snprintf(g_queue_message, sizeof(g_queue_message), "Not powered off: %d backup(s) failed", failed);
+    queue_save_locked();
+    pthread_mutex_unlock(&g_queue_mtx);
+    logprintf("[PManager] Queue %s in %lld s: %d done, %d failed", stopped ? "stopped" : "finished",
+              (long long)(time(NULL) - started), done, failed);
+    notify("PManager: backups %s, %d done, %d failed", stopped ? "stopped" : "finished", done, failed);
+    char why[160] = {0};
+    if (power && !failed && done && power_off_start(why, sizeof(why)) < 0)
+        logprintf("[PManager] ERROR power off after the backups: %s", why);
+    pthread_mutex_lock(&g_queue_mtx);
+    if (why[0]) snprintf(g_queue_message, sizeof(g_queue_message), "Not powered off: %s", why);
+    g_queue_running = g_queue_power = 0;
+    pthread_mutex_unlock(&g_queue_mtx);
+    return NULL;
+}
+
+static int queue_start_locked(void) {
+    pthread_t thread;
+    pthread_attr_t attr;
+    atomic_store(&g_queue_stop, 0);
+    server_down_reset();
+    g_queue_message[0] = 0;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    g_queue_running = pthread_create(&thread, &attr, queue_thread, NULL) == 0;
+    pthread_attr_destroy(&attr);
+    if (g_queue_running) pthread_detach(thread);
+    return g_queue_running;
+}
+
+static int queue_word(const char *text, size_t cap) {
+    size_t n = strlen(text);
+    for (const char *p = text; *p; p++) if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-') return 0;
+    return n && n < cap;
+}
+
+/* First line: user, destinations (local,usb,cloud), 1 to power off afterwards.
+ * Each other line: game id, name. All separated by tabs. */
+static const char *queue_fill_locked(char *body) {
+    char *save = NULL, *v[3], *line = strtok_r(body, "\n", &save), *games[QUEUE_MAX / 3][2];
+    static const char *const dests[] = { "local", "usb", "cloud" };
+    int count = 0;
+    if (!line || queue_fields(line, v, 3) != 3 || !queue_word(v[0], 16)) return "Invalid request";
+    while ((line = strtok_r(NULL, "\n", &save))) {
+        if (count == QUEUE_MAX / 3) return "Too many games at once";
+        if (queue_fields(line, games[count], 2) != 2 || !queue_word(games[count][0], 32)) return "Invalid game";
+        count++;
+    }
+    int chosen = 0;
+    for (int d = 0; d < 3; d++) chosen += target_has(v[1], dests[d]);
+    if (!count || !chosen) return "Nothing to back up";
+    if (!g_queue) g_queue = calloc(QUEUE_MAX, sizeof(*g_queue));
+    if (!g_queue) return "Out of memory";
+    g_queue_count = 0;
+    g_queue_power = v[2][0] == '1';
+    /* every game into the PS5 folder first, then the rest game by game */
+    for (int pass = 0; pass < 2; pass++)
+        for (int g = 0; g < count; g++)
+            for (int d = pass; d < (pass ? 3 : 1); d++) {
+                if (!target_has(v[1], dests[d])) continue;
+                queue_item_t *q = &g_queue[g_queue_count++];
+                memset(q, 0, sizeof(*q));
+                snprintf(q->uid, sizeof(q->uid), "%s", v[0]);
+                snprintf(q->id, sizeof(q->id), "%s", games[g][0]);
+                snprintf(q->dest, sizeof(q->dest), "%s", dests[d]);
+                queue_text(q->name, sizeof(q->name), games[g][1]);
+                strcpy(q->state, "waiting");
+            }
+    logprintf("[PManager] Queue started: %d game(s) to %s%s", count, v[1], g_queue_power ? ", then power off" : "");
+    return NULL;
+}
+
+static void queue_post(int sock, const char *url, char *body) {
+    const char *error = NULL;
+    pthread_mutex_lock(&g_queue_mtx);
+    if (!strcmp(url, "/api/queue/run")) {
+        error = g_queue_running ? "A backup queue is already running" : queue_fill_locked(body);
+        if (!error && !queue_start_locked()) error = "Could not start the queue";
+    } else if (!strcmp(url, "/api/queue/retry")) {
+        /* all failed ones, or just "game<tab>destination" */
+        char *v[2];
+        int one = body[0] && queue_fields(body, v, 2) == 2, found = 0;
+        for (int i = 0; !g_queue_running && i < g_queue_count; i++) {
+            queue_item_t *q = &g_queue[i];
+            if (strcmp(q->state, "failed") || (one && (strcmp(q->id, v[0]) || strcmp(q->dest, v[1])))) continue;
+            strcpy(q->state, "waiting");
+            q->note[0] = 0;
+            found++;
+        }
+        if (g_queue_running) error = "A backup queue is already running";
+        else if (!found) error = "Nothing to retry";
+        else if (!queue_start_locked()) error = "Could not start the queue";
+    } else if (!strcmp(url, "/api/queue/keepon")) {
+        g_queue_power = 0;
+        logprintf("[PManager] Power off after the backups cancelled");
+    } else if (!strcmp(url, "/api/queue/stop") || !strcmp(url, "/api/queue/stop?clear=1")) {
+        int clear = strchr(url, '?') != NULL, kept = 0;
+        g_queue_power = 0;
+        if (g_queue_running) atomic_store(&g_queue_stop, clear ? 2 : 1);
+        for (int i = 0; clear && i < g_queue_count; i++)
+            if (g_queue_running && !strcmp(g_queue[i].state, "running")) {
+                if (kept != i) g_queue[kept] = g_queue[i];
+                kept++;
+            }
+        if (clear) g_queue_count = kept;
+        queue_save_locked();
+        /* Clearing also forgets the automatic backups waiting to be repeated. */
+        DIR *dir = clear ? opendir(CLOUD_PENDING_DIR) : NULL;
+        for (struct dirent *e; dir && (e = readdir(dir));) {
+            char path[MAX_PATH_LEN];
+            snprintf(path, sizeof(path), CLOUD_PENDING_DIR "/%s", e->d_name);
+            if (e->d_name[0] != '.') unlink(path);
+        }
+        if (dir) closedir(dir);
+        logprintf("[PManager] Queue %s", clear ? "cleared" : "stop asked: the current game finishes first");
+    } else error = "Unknown request";
+    pthread_mutex_unlock(&g_queue_mtx);
+    char json[160];
+    snprintf(json, sizeof(json), error ? "{\"error\":\"%s\"}" : "{\"ok\":true}", error);
+    http_json(sock, json);
+}
+
+static void queue_send(int sock) {
+    char title[128], message[600];
+    pthread_mutex_lock(&g_history_mtx);
+    json_escape(g_now_title, title, sizeof(title));
+    int automatic = g_now_auto;
+    pthread_mutex_unlock(&g_history_mtx);
+    pthread_mutex_lock(&g_queue_mtx);
+    size_t cap = 2048 + (size_t)g_queue_count * 1200, n;
+    char *json = malloc(cap);
+    if (json) {
+        json_escape(g_queue_message, message, sizeof(message));
+        n = (size_t)snprintf(json, cap, "{\"stop\":%d,\"job\":{\"title\":\"%s\",\"auto\":%s},\"queue\":{\"running\":%s,"
+                             "\"power\":%s,\"message\":\"%s\",\"items\":[", atomic_load(&g_queue_stop), title,
+                             automatic ? "true" : "false", g_queue_running ? "true" : "false",
+                             g_queue_power ? "true" : "false", message);
+        for (int i = 0; i < g_queue_count; i++) {
+            queue_item_t *q = &g_queue[i];
+            char name[300], note[600];
+            json_escape(q->name, name, sizeof(name));
+            json_escape(q->note, note, sizeof(note));
+            n += (size_t)snprintf(json + n, cap - n, "%s{\"id\":\"%s\",\"dest\":\"%s\",\"state\":\"%s\",\"pct\":%d,"
+                                  "\"name\":\"%s\",\"note\":\"%s\"}", i ? "," : "", q->id, q->dest, q->state, q->pct, name, note);
+        }
+        n += (size_t)snprintf(json + n, cap - n, "]}}");
+    }
+    pthread_mutex_unlock(&g_queue_mtx);
+    if (json) home_send_json(sock, json, n);
+    else http_json(sock, "{\"error\":\"Out of memory\"}");
+    free(json);
 }
 
 static void power_send_status(int sock) {
@@ -6854,7 +7386,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return NULL;
      }
 
-     if (strcmp(method, "POST") == 0 && (strcmp(url, "/api/queue") == 0 || strncmp(url, "/api/queue/", 11) == 0
+     if (strcmp(method, "POST") == 0 && (strncmp(url, "/api/queue/", 11) == 0
                                          || strcmp(url, "/api/log") == 0
                                          || strcmp(url, "/api/history/clear") == 0)) {
          char *iobuf = malloc(BUF_SIZE);
@@ -11905,6 +12437,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          logprintf("[PManager] sceNetInit failed; cloud FTP uploads may not work\n");
      notify("PManager v" PM_VERSION ": port %d", PORT);
      bk_load();
+     queue_load();
      bk_check_async();
      start_auto_watcher();
 
