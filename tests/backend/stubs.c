@@ -43,8 +43,47 @@ int kernel_set_ucred_caps() { return -1; }
 int sceFsInitUmountSaveDataOpt() { return 0; }
 int sceFsInitMountSaveDataOpt() { return 0; }
 int sceFsInitCreatePfsSaveDataOpt() { return 0; }
-int sceFsMountSaveData() { return -1; }
-int sceFsUmountSaveData() { return -1; }
+
+/* Save images that can be opened: 4096 bytes of header, then a tar of the
+ * files. As on the console, the image belongs to the PS5 while it is open, so
+ * a change to it from outside is noted in /data/test/image_abuse. */
+#include <stdlib.h>
+#include <sys/stat.h>
+static char open_image[1024];
+static struct stat open_stat;
+
+int sceFsMountSaveData(const void *options, const char *image, const char *point, const void *key) {
+    (void)options; (void)key;
+    char magic[6] = {0}, command[4096];
+    FILE *f = fopen(image, "rb");
+    if (!f) return -1;
+    if (fseek(f, 4096 + 257, SEEK_SET) || fread(magic, 1, 5, f) != 5) magic[0] = 0;
+    fclose(f);
+    if (strcmp(magic, "ustar") || open_image[0]) return -1;
+    snprintf(command, sizeof(command), "mkdir -p '%s' && tail -c +4097 '%s' | tar -x -C '%s'", point, image, point);
+    if (system(command)) return -1;
+    snprintf(open_image, sizeof(open_image), "%s", image);
+    stat(image, &open_stat);
+    return 1;
+}
+int sceFsUmountSaveData(const void *options, const char *point, int handle, int force) {
+    (void)options; (void)handle; (void)force;
+    char command[4096];
+    struct stat now;
+    FILE *f = fopen("/data/test/unmount_fails", "r");
+    if (f) { fclose(f); return -1; }
+    if (!open_image[0]) return -1;
+    if (stat(open_image, &now) || now.st_ino != open_stat.st_ino || now.st_size != open_stat.st_size ||
+        now.st_mtim.tv_nsec != open_stat.st_mtim.tv_nsec) {
+        f = fopen("/data/test/image_abuse", "a");
+        if (f) { fprintf(f, "%s\n", open_image); fclose(f); }
+    }
+    snprintf(command, sizeof(command),
+             "head -c 4096 '%s' > /data/test/head; { cat /data/test/head; tar -c --format=ustar -C '%s' .; } > '%s';"
+             " find '%s' -mindepth 1 -delete", open_image, point, open_image, point);
+    open_image[0] = 0;
+    return system(command) ? -1 : 0;
+}
 int sceFsCreatePfsSaveDataImage() { return -1; }
 int sceFsUfsAllocateSaveData() { return -1; }
 int sysctlbyname() { return -1; }

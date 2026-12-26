@@ -39,7 +39,7 @@ sandboxed() {
             for dir in /data /user /mnt /system_data; do mkdir -p "$dir"; mount -t tmpfs none "$dir"; done
             python3 -B "$@"' run "$root/tests/backend/test_backend.py" "$@"
     else
-        bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind /usr /usr --ro-bind /etc /etc \
+        bwrap --unshare-user --uid 0 --gid 0 --die-with-parent --unshare-net --unshare-pid --ro-bind /usr /usr --ro-bind /etc /etc \
             --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
             --proc /proc --dev /dev --tmpfs /tmp --tmpfs /data --tmpfs /user --tmpfs /mnt --tmpfs /system_data \
             --ro-bind "$out" "$out" --ro-bind "$root/tests/backend" /tests \

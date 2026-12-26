@@ -483,6 +483,33 @@ test('decrypted automatic-backup setting defaults off and survives save', async 
   await expect(toggle).toBeChecked();
 });
 
+test('saves are named by path, and edits that were not installed are reported', async ({ page }) => {
+  const asked = [];
+  const note = answer => (route, url) => {
+    asked.push([url.pathname, url.searchParams.get('save'), route.request().headers()['x-pmanager-request']]);
+    return json(route, answer(url));
+  };
+  const usb = n => ({ title_id: 'CUSA00005', title_name: 'Game', save_name: 'sdimg_' + n, path: '/mnt/usb0/a b&c/sdimg_' + n, type: 'ps4', usb: true, uid: '' });
+  await openApp(page, {
+    '/api/import_usb_save': note(url => ({ ok: true, title_id: 'CUSA00005', dir_name: url.searchParams.get('save').slice(-1) })),
+    '/api/delete_save': note(() => ({ ok: true })),
+    '/api/unmount': note(() => ({ ok: false, mounted: false, error: 'Your changes are in /data/garlic/recovered/x' })),
+  });
+  await page.evaluate(saves => {
+    S = saves; showConfirmModal = async () => true; load = async () => {};
+    return importAllUsb('CUSA00005');
+  }, [usb('A'), usb('B')]);
+  await page.evaluate(() => deleteSave(1));
+  await page.evaluate(() => { mt = true; si = 0; return um(); });
+  expect(asked).toEqual([
+    ['/api/import_usb_save', '/mnt/usb0/a b&c/sdimg_A', '1'],
+    ['/api/import_usb_save', '/mnt/usb0/a b&c/sdimg_B', '1'],
+    ['/api/delete_save', '/mnt/usb0/a b&c/sdimg_B', '1'],
+    ['/api/unmount', null, '1'],
+  ]);
+  await expect(page.locator('#log')).toContainText('Your changes are in /data/garlic/recovered/x');
+});
+
 /* Stands in for the queue on the PS5. It finishes at the second look. */
 function ps5Queue(calls) {
   const q = { items: [], running: false, stop: 0, power: false, message: '', hold: false, fails: () => false, looks: 0 };

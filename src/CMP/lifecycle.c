@@ -234,7 +234,8 @@ static int garlic_lifecycle_finish(void) {
     }
     if (g_mounted) {
         logprintf("[PManager] Shutdown unmounting the tracked save\n");
-        if (unmount_save() < 0) {
+        /* Closed but with the edits kept elsewhere is no reason to stay running. */
+        if (unmount_save() < 0 && g_mounted) {
             pthread_mutex_unlock(&g_mtx);
             garlic_lifecycle_fail("Native save unmount failed");
             return 0;

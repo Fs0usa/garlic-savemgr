@@ -1,4 +1,5 @@
 """End-to-end tests of the real server and its background jobs (see run.sh)."""
+import base64
 import io
 import json
 import os
@@ -6,7 +7,9 @@ import shutil
 import signal
 import socket
 import subprocess
+import struct
 import sys
+import tarfile
 import threading
 import time
 import types
@@ -109,7 +112,8 @@ class FtpServer:
 
 def call(path, body=None):
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(BASE + path, data=data, method="GET" if data is None else "POST")
+    request = urllib.request.Request(BASE + path, data=data, method="GET" if data is None else "POST",
+                                     headers={"X-PManager-Request": "1"})
     with urllib.request.urlopen(request, timeout=10) as response:
         return response.read().decode(errors="replace")
 
@@ -135,6 +139,40 @@ def put(path, content):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as handle:
         handle.write(content)
+
+
+def make_sfo(title, slot):
+    entries = [("ACCOUNT_ID", struct.pack("<Q", 0x1122334455667788)), ("FORMAT", b"obs\0"),
+               ("MAINTITLE", b"Test game\0"), ("SAVEDATA_BLOCKS", struct.pack("<Q", 96)),
+               ("SAVEDATA_DIRECTORY", slot.encode() + b"\0"), ("TITLE_ID", title.encode() + b"\0")]
+    index, keys, data = b"", b"", b""
+    for key, value in entries:
+        index += struct.pack("<HHIII", len(keys), 0x0204, len(value), len(value), len(data))
+        keys += key.encode() + b"\0"
+        data += value
+    start = 20 + len(index)
+    return struct.pack("<4sIIII", b"\0PSF", 0x101, start, start + len(keys), len(entries)) + index + keys + data
+
+
+def image(files):
+    """A PS4 save image the fake PS5 (stubs.c) can open."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(content), 0o777
+            archive.addfile(info, io.BytesIO(content))
+    return b"\1" + bytes(4095) + out.getvalue()
+
+
+def in_image(blob):
+    with tarfile.open(fileobj=io.BytesIO(blob[4096:])) as archive:
+        return {m.name.removeprefix("./"): archive.extractfile(m).read() for m in archive if m.isfile()}
+
+
+def read(path):
+    with open(path, "rb") as handle:
+        return handle.read()
 
 
 def unzip(blob):
@@ -1020,10 +1058,295 @@ class BackendTest(unittest.TestCase):
         self.assertIsNone(new.poll())
 
 
+PS4 = "CUSA00005"
+PS4_SAVES = f"/user/home/{UID}/savedata/{PS4}"
+KEY = bytes(range(96))
+
+
+class SaveSafetyTest(BackendTest):
+    """Opening, editing, importing and deleting saves must never cost one."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.add_save("A")
+
+    def add_save(self, slot, folder=PS4_SAVES, title=PS4, progress=b"old progress"):
+        path = f"{folder}/sdimg_{slot}"
+        put(path, image({"game.dat": progress, "memory.dat": b"m", "sce_sys/param.sfo": make_sfo(title, slot)}))
+        put(f"{folder}/{slot}.bin", KEY)
+        return path
+
+    def on(self, route, path, more=""):
+        return api(f"/api/{route}?save={urllib.parse.quote(path, safe='')}{more}")
+
+    def open(self, path=None):
+        opened = self.on("mount", path or self.path)
+        self.assertNotIn("error", opened)
+
+    def write(self, content, name="game.dat"):
+        return self.raw(f"/api/write_file?name={name}", base64.b64encode(content))
+
+    def raw(self, path, body, length=None):
+        """POST that can promise more bytes than it sends."""
+        with socket.create_connection(("127.0.0.1", 8082), timeout=20) as conn:
+            conn.sendall(f"POST {path} HTTP/1.1\r\nX-PManager-Request: 1\r\n"
+                         f"Content-Length: {length or len(body)}\r\n\r\n".encode() + body)
+            conn.shutdown(socket.SHUT_WR)
+            reply = b"".join(iter(lambda: conn.recv(65536), b""))
+        return json.loads(reply.split(b"\r\n\r\n", 1)[1])
+
+    def recovered(self):
+        folder = "/data/garlic/recovered"
+        return {n: read(f"{folder}/{n}") for n in os.listdir(folder)} if os.path.isdir(folder) else {}
+
+    def no_leftovers(self, folder=PS4_SAVES):
+        self.assertEqual([n for n in os.listdir(folder) if n.startswith(".")], [])
+
+    def upload_import(self, progress=b"imported", slot="A"):
+        self.assertEqual(self.raw("/api/upload_key", KEY[::-1]), {"ok": True})
+        blob = image({"game.dat": progress, "sce_sys/param.sfo": make_sfo(PS4, slot)})
+        reply = self.raw("/api/import_encrypted?ps4=1&uid=" + UID, blob)
+        self.assertTrue(reply.get("ok"), reply)
+
+    # ── keep last N, with several users ─────────────────────────
+
+    def test_keep_last_never_deletes_another_users_backups(self):
+        other = "20000000"
+        put(f"/user/home/{other}/savedata_prospero/{TITLE}/sdimg_SLOT1", b"theirs")
+        self.assertNotIn("error", api("/api/settings/cloud",
+                                      {"backup_targets": {"keep_last": 1, "local": {"enabled": True}}}))
+        for uid in (UID, other):
+            self.assertEqual(api(f"/api/cloud/upload_title?id={TITLE}&uid={uid}&target=local"), {"ok": True})
+            wait_for(lambda: not self.job()["running"], "the backup job")
+            self.assertTrue(self.job()["last_ok"], self.job())
+            time.sleep(1.1)
+        for uid in (UID, other):
+            folder = f"/data/garlic/backups/{TITLE}/{uid}"
+            self.assertEqual(len(os.listdir(folder)), 1, uid)
+        self.assertIn(b"theirs", unzip(read(f"{folder}/{os.listdir(folder)[0]}")).values())
+
+    # ── opening and closing ─────────────────────────────────────
+
+    def test_looking_at_a_save_never_changes_it(self):
+        before = read(self.path), os.stat(self.path).st_mtime_ns, os.stat(self.path).st_ino
+        self.open()
+        self.assertIn("game.dat", call("/api/files"))
+        self.assertEqual(api("/api/unmount"), {"ok": True})
+        self.assertEqual((read(self.path), os.stat(self.path).st_mtime_ns, os.stat(self.path).st_ino), before)
+
+    def test_newer_progress_survives_a_save_left_open(self):
+        self.open()
+        newer = image({"game.dat": b"newer"})
+        put(self.path, newer)
+        self.configure()
+        self.assertTrue(self.backup("local")["last_ok"])  # closes the open save
+        self.assertEqual(read(self.path), newer)
+
+    def test_edits_reach_the_installed_save(self):
+        os.chmod(self.path, 0o640)
+        self.open()
+        self.assertEqual(self.write(b"edited")["size"], 6)
+        self.assertTrue(self.raw("/api/patch_file?name=game.dat&offset=0", base64.b64encode(b"E"))["ok"])
+        self.assertTrue(self.raw("/api/upload_file?name=memory.dat", b"uploaded")["ok"])
+        self.assertEqual(api("/api/unmount"), {"ok": True})
+        files = in_image(read(self.path))
+        self.assertEqual((files["game.dat"], files["memory.dat"]), (b"Edited", b"uploaded"))
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o640)
+        self.no_leftovers()
+
+    def test_every_other_way_to_edit_reaches_the_installed_save(self):
+        self.open()
+        self.assertTrue(api("/api/delete_file?name=game.dat")["ok"])
+        self.assertEqual(api("/api/unmount"), {"ok": True})
+        self.assertNotIn("game.dat", in_image(read(self.path)))
+        self.open()
+        self.assertTrue(api("/api/editor/open?name=memory.dat")["ok"])
+        self.assertTrue(self.raw("/api/editor/patch?offset=0", b"X")["ok"])
+        self.assertTrue(api("/api/editor/save")["ok"])
+        self.assertEqual(api("/api/unmount"), {"ok": True})
+        self.assertEqual(in_image(read(self.path))["memory.dat"], b"X")
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as archive:
+            archive.writestr("memory.dat", b"from zip")
+        self.open()
+        self.assertEqual(self.raw("/api/upload", packed.getvalue()), {"files": 1})
+        self.assertEqual(api("/api/unmount"), {"ok": True})
+        self.assertEqual(in_image(read(self.path))["memory.dat"], b"from zip")
+
+    def test_edits_never_replace_progress_the_game_saved_meanwhile(self):
+        self.open()
+        self.write(b"edited")
+        newer = image({"game.dat": b"newer"})
+        put(self.path, newer)
+        self.assertIn("saved again", api("/api/unmount")["error"])
+        self.assertEqual(read(self.path), newer)
+        kept = self.recovered()
+        self.assertEqual([in_image(v)["game.dat"] for n, v in kept.items() if not n.endswith(".bin")], [b"edited"])
+        self.assertIn(KEY, kept.values())
+        self.assertEqual(api("/api/unmount"), {"ok": True, "already_unmounted": True})
+
+    def test_edits_wait_outside_while_the_game_runs(self):
+        before = read(self.path)
+        self.open()
+        self.write(b"edited")
+        put("/data/test/running", f"7 {PS4}".encode())
+        self.assertIn("is running", api("/api/unmount")["error"])
+        self.assertEqual(read(self.path), before)
+        self.assertEqual(len(self.recovered()), 2)
+
+    def test_a_full_drive_costs_neither_the_save_nor_the_edits(self):
+        before = read(self.path)
+        self.open()
+        self.write(b"edited")
+        put("/data/test/no_space", b"")
+        self.assertIn("Not enough free space", api("/api/unmount")["error"])
+        self.assertEqual(read(self.path), before)
+        self.assertIn(b"edited", [in_image(v)["game.dat"] for n, v in self.recovered().items() if not n.endswith(".bin")])
+        self.no_leftovers()
+
+    def test_exports_leave_the_saves_alone(self):
+        second = self.add_save("B")
+        put("/mnt/usb0/x", b"")
+        def state():
+            return [(read(p), os.stat(p).st_mtime_ns, os.stat(p).st_ino) for p in (self.path, second)]
+        before = state()
+        self.assertTrue(self.on("dump_usb", self.path, "&usb=0")["ok"])
+        self.assertEqual(read(f"/mnt/usb0/PS5/SAVEDATA/GARLIC/{PS4}/sdimg_A/game.dat"), b"old progress")
+        self.assertEqual(api(f"/api/dump_title_dec_usb?id={PS4}&usb=0")["copied"], 2)
+        with urllib.request.urlopen(f"{BASE}/api/export_title_dec?id={PS4}", timeout=10) as reply:
+            self.assertIn(b"old progress", unzip(reply.read()).values())
+        self.assertEqual(state(), before)
+
+    # ── the right save ──────────────────────────────────────────
+
+    def test_delete_removes_the_named_save_even_after_the_list_changed(self):
+        listed = [s["path"] for s in api("/api/saves")["saves"]]
+        self.assertIn(self.path, listed)
+        self.add_save("0", folder=f"/user/home/{UID}/savedata/CUSA00001", title="CUSA00001")
+        self.assertEqual(self.on("delete_save", self.path), {"ok": True})
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(set(s["path"] for s in api("/api/saves")["saves"]),
+                         set(listed) - {self.path} | {f"/user/home/{UID}/savedata/CUSA00001/sdimg_0"})
+        left = len(api("/api/saves")["saves"])
+        for query in ("idx=0", f"save={urllib.parse.quote(self.path)}", ""):
+            self.assertIn("error", api("/api/delete_save?" + query), query)
+        self.assertEqual(len(api("/api/saves")["saves"]), left)
+
+    def test_a_deleted_save_does_not_come_back_when_it_was_open(self):
+        self.open()
+        self.write(b"edited")
+        self.assertEqual(self.on("delete_save", self.path), {"ok": True})
+        self.assertFalse(os.path.exists(self.path))
+
+    # ── names stay inside the save ──────────────────────────────
+
+    def test_file_names_cannot_leave_the_save(self):
+        put("/data/garlic/private", b"private")
+        self.open()
+        for name in ("../garlic/private", "..%2Fgarlic%2Fprivate", "sce_sys/../../garlic/private",
+                     "/data/garlic/private", "./../garlic/private", ""):
+            for route in ("read_file", "download_file", "editor/open", "delete_file"):
+                self.assertIn("error", call(f"/api/{route}?name={name}")[:40], (route, name))
+            self.assertEqual(api("/api/file_exists?name=" + name), {"exists": False})
+            for route in ("write_file", "patch_file", "upload_file"):
+                self.assertIn("error", self.raw(f"/api/{route}?name={name}", b"QUFB"), (route, name))
+        self.assertEqual(read("/data/garlic/private"), b"private")
+        self.assertEqual(api("/api/file_exists?name=sce_sys%2Fparam.sfo"), {"exists": True})
+
+    def test_other_websites_cannot_change_saves(self):
+        quoted = urllib.parse.quote(self.path)
+        for route in (f"mount?save={quoted}", f"delete_save?save={quoted}", f"delete_title?id={PS4}", "unmount",
+                      "import_finish", "delete_file?name=game.dat"):
+            with urllib.request.urlopen(f"{BASE}/api/{route}", timeout=10) as reply:
+                self.assertIn(b"Request refused", reply.read(), route)
+        self.assertTrue(os.path.exists(self.path))
+
+    # ── uploads ─────────────────────────────────────────────────
+
+    def test_an_upload_never_overwrites_an_open_image(self):
+        for _ in range(2):
+            self.upload_import()
+        blob = image({"game.dat": b"x", "sce_sys/param.sfo": make_sfo(PS4, "A")})
+        for route in ("decrypt_upload?ps4=1&name=A", f"resign?ps4=1&uid={UID}&aid=1122334455667788"):
+            for _ in range(2):
+                self.raw("/api/upload_key", KEY)
+                self.raw("/api/" + route, blob)
+        self.assertFalse(os.path.exists("/data/test/image_abuse"))
+        self.upload_import()
+        put("/data/test/unmount_fails", b"")
+        self.assertIn("could not close", self.raw("/api/import_encrypted?ps4=1", blob)["error"])
+        os.remove("/data/test/unmount_fails")
+        api("/api/unmount")
+        self.assertFalse(os.path.exists("/data/test/image_abuse"))
+
+    def test_a_cut_off_upload_is_refused(self):
+        blob = image({"game.dat": b"x", "sce_sys/param.sfo": make_sfo(PS4, "A")})
+        for route in ("import_encrypted?ps4=1", "resign?ps4=1&aid=1122334455667788", "decrypt_upload?ps4=1"):
+            self.raw("/api/upload_key", KEY)
+            reply = self.raw("/api/" + route, blob, length=len(blob) + 5000)
+            self.assertIn("Upload", reply.get("error", ""), route)
+        self.assertEqual(api("/api/unmount"), {"ok": True, "already_unmounted": True})
+
+    def test_an_upload_without_its_key_does_not_use_an_older_key(self):
+        self.upload_import()
+        blob = image({"game.dat": b"x", "sce_sys/param.sfo": make_sfo(PS4, "A")})
+        self.assertIn("Mount failed", self.raw("/api/import_encrypted?ps4=1", blob)["error"])
+
+    # ── routes that use up a temporary image ────────────────────
+
+    def test_an_installed_save_is_never_used_up(self):
+        before = read(self.path)
+        self.open()
+        for route in ("download_new?name=x", f"import_finish?uid={UID}", f"import_finish?uid={UID}&force=1"):
+            self.assertIn("error", api("/api/" + route), route)
+        self.assertEqual(api("/api/unmount"), {"ok": True})
+        self.assertEqual(read(self.path), before)
+
+    # ── imports ─────────────────────────────────────────────────
+
+    def test_import_replaces_the_save_and_its_key(self):
+        self.upload_import()
+        self.assertTrue(api(f"/api/import_finish?uid={UID}").get("ok"))
+        self.assertEqual(in_image(read(self.path))["game.dat"], b"imported")
+        self.assertEqual(read(f"{PS4_SAVES}/A.bin"), KEY[::-1])
+        self.no_leftovers()
+
+    def test_a_failed_import_leaves_the_installed_save(self):
+        before = read(self.path)
+        for cause, content, message in (("no_space", b"", "Not enough free space"),
+                                        ("running", f"7 {PS4}".encode(), "is running")):
+            self.upload_import()
+            put("/data/test/" + cause, content)
+            self.assertIn(message, api(f"/api/import_finish?uid={UID}")["error"])
+            os.remove("/data/test/" + cause)
+            self.assertEqual((read(self.path), read(f"{PS4_SAVES}/A.bin")), (before, KEY))
+            self.no_leftovers()
+
+    def test_usb_imports_install_each_save_and_leave_the_drive_alone(self):
+        folder = f"/mnt/usb0/PS5/SAVEDATA/GARLIC/{PS4}"
+        usb = {slot: self.add_save(slot, folder=folder, progress=f"usb {slot}".encode()) for slot in "ABC"}
+        before = {p: read(p) for p in usb.values()}
+        api("/api/saves")
+        put("/data/test/no_space", b"")
+        installed = read(self.path)
+        self.assertIn("Not enough", self.on("import_usb_save", usb["A"], f"&uid={UID}")["error"])
+        self.assertEqual(read(self.path), installed)
+        os.remove("/data/test/no_space")
+        for path in usb.values():
+            reply = self.on("import_usb_save", path, f"&uid={UID}")
+            self.assertTrue(reply.get("ok"), reply)
+        for slot in "ABC":
+            self.assertEqual(in_image(read(f"{PS4_SAVES}/sdimg_{slot}"))["game.dat"], f"usb {slot}".encode())
+        self.assertEqual({p: read(p) for p in usb.values()}, before)
+        self.assertIn("error", self.on("import_usb_save", self.path))
+        self.no_leftovers()
+
+
 def load_tests(loader, tests, pattern):
     """PM_SHARD=1/4 runs every fourth test; run.sh runs the shards side by side."""
     part, parts = map(int, os.environ.get("PM_SHARD", "0/1").split("/"))
-    every = [test for group in tests for test in group]
+    # SaveSafetyTest borrows BackendTest's helpers, not its tests.
+    every = [test for group in tests for test in group if test._testMethodName in type(test).__dict__]
     return unittest.TestSuite(every[part::parts])
 
 

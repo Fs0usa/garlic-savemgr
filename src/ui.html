@@ -709,6 +709,11 @@ function t(key, fallback, vars) {
 }
 
 /* ── State ─────────────────────────────────────────── */
+/* The server refuses changes without this header, which other websites cannot send. */
+const plainFetch = window.fetch.bind(window);
+window.fetch = (url, options = {}) => plainFetch(url, typeof url === 'string' && url.startsWith('/api/')
+  ? {...options, headers: {'X-PManager-Request': '1', ...options.headers}} : options);
+
 let S = [], si = -1, tab = 'home';
 let mt = false, bsy = false;
 let activeSaveTransfer = null;
@@ -924,6 +929,7 @@ function upload(url, file, onProgress, respType) {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-PManager-Request', '1');
     if (job) xhr.setRequestHeader('X-Garlic-Transfer', job.id);
     if (respType) xhr.responseType = respType;
     xhr.timeout = job ? 0 : 3600000;
@@ -3896,6 +3902,16 @@ async function doImportFinish() {
   return d;
 }
 
+/* A save is named by its path: positions in the list change when one is added or deleted. */
+const saveQ = s => 'save=' + encodeURIComponent(s.path);
+
+/* Closes the open save. Throws when the edits did not reach the installed save. */
+async function closeSave() {
+  const d = await (await fetch('/api/unmount')).json();
+  mt = !!d.mounted;
+  if (d.error) throw new Error(d.error);
+}
+
 /* ── Mount & browse save ───────────────────────────── */
 async function mountBrw(i) {
   if (bsy) return;
@@ -3903,7 +3919,7 @@ async function mountBrw(i) {
   const s = S[i];
   try {
     log('Mounting ' + s.title_id + '/' + s.save_name + '...');
-    let r = await fetch('/api/mount?idx=' + i);
+    let r = await fetch('/api/mount?' + saveQ(s));
     let d = await r.json();
     if (d.error) { log('Mount failed: ' + d.error, 'err'); bsy = false; renderCt(); return }
     mt = true;
@@ -3920,7 +3936,7 @@ async function mountBrw(i) {
       const result = await showSfoModal({anyway: false});
       if (result && result.type === 'regen') {
         log('param.sfo regenerated', 'ok');
-        let r2 = await fetch('/api/mount?idx=' + i);
+        let r2 = await fetch('/api/mount?' + saveQ(s));
         let d2 = await r2.json();
         if (!d2.error) {
           cf = d2.files || [];
@@ -4175,7 +4191,7 @@ async function importSingleUsb(idx) {
   bsy = true;
   try {
     log('Importing ' + s.title_id + '/' + s.save_name + ' to system...');
-    let r = await fetch('/api/import_usb_save?idx=' + idx + '&uid=' + encodeURIComponent(curUid));
+    let r = await fetch('/api/import_usb_save?' + saveQ(s) + '&uid=' + encodeURIComponent(curUid));
     let d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Imported ' + d.title_id + '/' + d.dir_name, 'ok');
@@ -4203,7 +4219,7 @@ async function importAllUsb(titleId) {
   for (const x of usbSaves) {
     try {
       log('Importing ' + x.s.save_name + '...');
-      const r = await fetch('/api/import_usb_save?idx=' + x.i + '&uid=' + encodeURIComponent(curUid));
+      const r = await fetch('/api/import_usb_save?' + saveQ(x.s) + '&uid=' + encodeURIComponent(curUid));
       const d = await r.json();
       if (d.error) throw new Error(d.error);
       imported++;
@@ -4227,9 +4243,9 @@ async function deleteCurrentSave() {
   if (!ok) return;
   bsy = true; renderTB();
   try {
-    if (mt) { await fetch('/api/unmount'); mt = false; }
+    if (mt) await closeSave();
     log('Deleting ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/delete_save?idx=' + si);
+    const r = await fetch('/api/delete_save?' + saveQ(s));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Deleted ' + s.save_name, 'ok');
@@ -4249,7 +4265,7 @@ async function deleteSave(idx) {
   if (!ok) return;
   try {
     log('Deleting ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/delete_save?idx=' + idx);
+    const r = await fetch('/api/delete_save?' + saveQ(s));
     const d = await r.json();
     if (d.error) { log('Delete failed: ' + d.error, 'err'); return; }
     log('Deleted ' + s.save_name, 'ok');
@@ -4984,10 +5000,10 @@ async function dlBin() {
   const s = S[si];
   try {
     log('Unmounting to finalize...');
-    await fetch('/api/unmount'); mt = false;
+    await closeSave();
     log('Downloading encrypted save...');
     const isPS4 = s.type === 'ps4';
-    const r = await fetch('/api/download_raw?idx=' + si);
+    const r = await fetch('/api/download_raw?' + saveQ(s));
     const b = await r.blob();
     const fname = isPS4 ? (s.title_id + '_' + s.save_name + '_enc.zip') : (s.title_id + '_' + s.save_name);
     dl(b, fname);
@@ -5229,18 +5245,18 @@ async function cloudBackupSave(idx) {
     if (mt) {
       bsy = true; renderTB();
       log('Unmounting to finalize encrypted save...');
-      await fetch('/api/unmount');
-      mt = false; cf = [];
+      await closeSave();
+      cf = [];
       bsy = false; renderTB();
     }
     const cfg = await loadCloudConfigForAction();
-    const handled = await googleDriveBackup('/api/cloud/package?idx=' + idx,
+    const handled = await googleDriveBackup('/api/cloud/package?' + saveQ(s),
       s.title_id + '_' + s.save_name + '_enc.zip',
       s.title_id + '/' + s.save_name);
     if (handled && !hasPs5BackupTargets(cfg)) return;
     cloudBusy = true;
     log('Starting cloud backup for ' + s.title_id + '/' + s.save_name + '...');
-    const r = await fetch('/api/cloud/upload?idx=' + idx + '&mode=enc');
+    const r = await fetch('/api/cloud/upload?' + saveQ(s) + '&mode=enc');
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Cloud backup running in background...');
@@ -5259,8 +5275,8 @@ async function cloudBackupTitle(titleId) {
     if (mt) {
       bsy = true; renderTB();
       log('Unmounting to finalize encrypted save...');
-      await fetch('/api/unmount');
-      mt = false; cf = [];
+      await closeSave();
+      cf = [];
       bsy = false; renderTB();
     }
     const cfg = await loadCloudConfigForAction();
@@ -5312,7 +5328,7 @@ async function dumpUsbTo(usbNum) {
   const s = S[si];
   try {
     log('Mounting & dumping decrypted ' + s.title_id + '/' + s.save_name + ' to USB ' + usbNum + '...');
-    const r = await fetch('/api/dump_usb?idx=' + si + '&usb=' + usbNum);
+    const r = await fetch('/api/dump_usb?' + saveQ(s) + '&usb=' + usbNum);
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Dumped decrypted save to ' + d.path, 'ok');
@@ -5336,7 +5352,7 @@ async function importUsb() {
   bsy = true; renderTB();
   try {
     log('Importing ' + s.title_id + '/' + s.save_name + ' to system...');
-    const r = await fetch('/api/import_usb_save?idx=' + si + '&uid=' + encodeURIComponent(curUid));
+    const r = await fetch('/api/import_usb_save?' + saveQ(s) + '&uid=' + encodeURIComponent(curUid));
     const d = await r.json();
     if (d.error) throw new Error(d.error);
     log('Imported ' + d.title_id + '/' + d.dir_name, 'ok');
@@ -5355,7 +5371,7 @@ async function um() {
   bsy = true; renderTB();
   try {
     log('Unmounting...');
-    await fetch('/api/unmount'); mt = false;
+    await closeSave();
     si = -1; renderL(); renderTB(); renderCt();
     log('Unmounted', 'ok');
   } catch (e) {
@@ -5367,8 +5383,8 @@ async function um() {
 /* ── Bulk export queue (sequential, web UI only) ───── */
 async function unmountIfNeeded() {
   if (!mt) return;
-  await fetch('/api/unmount');
-  mt = false; cf = [];
+  try { await closeSave(); } catch (e) { log(e.message, 'err'); }
+  cf = [];
 }
 
 async function bulkExportTitle(titleId, decrypted) {

@@ -115,12 +115,18 @@ Supported destinations:
 
 The legacy top-level `provider` field still works, but `backup_targets` can enable multiple destinations at once. Manual and auto title backups package one encrypted/restorable ZIP under `/data/garlic/tmp`, then distribute that same ZIP to every enabled PS5-side destination (`local`, `usb`, `ftp`). Google Drive browser mode remains a browser/queue destination.
 
+### Editing and importing saves
+
+An installed save changes only when you edit it or import over it. The new file is written next to the old one, checked, and then swapped in. If the game saved again meanwhile, is running, or the drive is full, the installed save is left alone and your edited copy is kept in `/data/garlic/recovered`.
+
+Requests that change something need the header `X-PManager-Request: 1`, so other websites cannot send them. Saves are named by `save=<path>`, as listed by `/api/saves`.
+
 ### Backup retention (`keep_last`)
 
 Every backup writes a new timestamped ZIP (`<target>/<TitleID>/<user|all>/<YYYYMMDD-HHMMSS>_<rest>.zip`), so old backups pile up. Set `backup_targets.keep_last` (Settings -> Backup Destinations -> "Keep last N backups per title") to limit this:
 
-- `0` (default): keep everything, same as before.
-- `N` (1-1000): after a ZIP is written successfully to the `local` or `usb` target, only the N newest ZIPs of the same series stay in that folder; older ones are deleted and each deletion is logged.
+- `0`: keep everything.
+- `N` (1-1000, default 2): after a ZIP is written successfully to the `local` or `usb` target, only the N newest ZIPs of the same series stay in that folder; older ones are deleted and each deletion is logged.
 
 A series is every file in the same folder named `<YYYYMMDD-HHMMSS>_<rest>` with the same `<rest>` as the new file (same title, same user/`all`, same save). Files with other names, `.tmp` files and folders are never touched. The ZIP that was just written is always kept, even if a file with a newer timestamp exists (for example after a clock change); it counts as one of the N. FTP and Google Drive are not pruned. If a POST to `/api/settings/cloud` leaves out `keep_last`, the stored value is kept.
 
@@ -142,9 +148,9 @@ The manual API endpoints are:
 - `GET /api/settings/cloud`
 - `POST /api/settings/cloud`
 - `GET /api/cloud/status`
-- `GET /api/cloud/upload?idx=N&mode=enc`
+- `GET /api/cloud/upload?save=<path>&mode=enc` (`<path>` as listed by `/api/saves`)
 - `GET /api/cloud/upload_title?id=<title_id>&mode=enc`
-- `GET /api/cloud/package?idx=N`
+- `GET /api/cloud/package?save=<path>`
 - `GET /api/cloud/package_title?id=<title_id>`
 - `GET /api/cloud/auto_status`
 - `POST /api/cloud/auto_scan`

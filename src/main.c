@@ -141,7 +141,10 @@
  char g_mount_point[MAX_PATH_LEN] = {0};
  int g_mounted = 0;
  static int g_mounted_idx = -1;
- static int g_mount_discard_changes = 0;
+ static int g_mount_edited = 0;          /* someone changed files in the open save */
+ static int g_mount_keep_copy = 0;       /* closing leaves the working copy for the caller */
+ static struct stat g_mount_original;    /* the installed file as it was when opened */
+ static char g_mount_title[32] = {0};
  static char g_mount_error[512] = {0};
  char g_local_copy[MAX_PATH_LEN] = {0};
  static uint8_t g_sealed_key[96] = {0};
@@ -1648,6 +1651,189 @@ static void socket_timeout(int fd, int seconds) {
      return result;
  }
 
+/* ── Replacing an installed save ────────────────────────────────── */
+static int same_content(const char *a, const char *b);
+static int space_for(const char *dir, uint64_t need, char *err, size_t err_sz);
+static void recursive_mkdir(const char *path);
+static void cloud_timestamp(char *out, size_t out_sz);
+static int auto_get_running_title(char *title_id, size_t title_sz, int *out_app_id);
+static void auto_save_title_id(const char *app_title, char *save_id, size_t save_sz);
+
+static int title_is_running(const char *title_id) {
+    char running[32];
+    if (!title_id[0] || !auto_get_running_title(running, sizeof(running), NULL)) return 0;
+    if (!strcmp(running, title_id)) return 1;
+    auto_save_title_id(running, running, sizeof(running));
+    return !strcmp(running, title_id);
+}
+
+/* A complete, checked copy of src next to dst, ready to be renamed over it.
+ * The leading dot keeps it out of the save list. */
+static int copy_beside(const char *src, const char *dst, int mode, char *tmp, size_t tmp_sz,
+                       char *err, size_t err_sz) {
+    char dir[MAX_PATH_LEN];
+    struct stat from, to, made;
+    int replaces = stat(dst, &to) == 0;
+    snprintf(dir, sizeof(dir), "%s", dst);
+    char *name = strrchr(dir, '/');
+    if (!name) { snprintf(err, err_sz, "Bad save path"); return -1; }
+    *name++ = 0;
+    if (snprintf(tmp, tmp_sz, "%s/.pm_%s", dir, name) >= (int)tmp_sz) {
+        snprintf(err, err_sz, "The save path is too long");
+        return -1;
+    }
+    if (stat(src, &from) < 0) { snprintf(err, err_sz, "Cannot read the new save (errno %d)", errno); return -1; }
+    if (replaces && from.st_dev == to.st_dev && from.st_ino == to.st_ino) {
+        snprintf(err, err_sz, "The new save and the installed save are the same file");
+        return -1;
+    }
+    if (!space_for(dir, (uint64_t)from.st_size, err, err_sz)) return -1;
+    int fd = -1;
+    if (copy_file(src, tmp) < 0 || (fd = open(tmp, O_RDWR)) < 0 || fsync(fd) < 0) {
+        snprintf(err, err_sz, "Cannot write the new save (errno %d: %s)", errno, strerror(errno));
+        goto fail;
+    }
+    if (replaces) fchown(fd, to.st_uid, to.st_gid);
+    fchmod(fd, (mode_t)(mode ? mode : replaces ? (int)(to.st_mode & 07777) : 0644));
+    if (replaces && (fstat(fd, &made) < 0 || made.st_uid != to.st_uid || made.st_gid != to.st_gid)) {
+        snprintf(err, err_sz, "Cannot give the new save the same owner as the installed one");
+        goto fail;
+    }
+    close(fd);
+    fd = -1;
+    if (!same_content(src, tmp)) {
+        snprintf(err, err_sz, "The new save was not written correctly");
+        goto fail;
+    }
+    return 0;
+fail:
+    if (fd >= 0) close(fd);
+    unlink(tmp);
+    return -1;
+}
+
+/* Puts src in place of the installed dst, with its PS4 key when key_src is
+ * set. dst is replaced only once the new files are complete on the same drive,
+ * so an error or a power cut leaves the installed save as it was. */
+static int install_save(const char *title_id, const char *src, const char *dst, const char *key_src,
+                        const char *key_dst, int mode, char *err, size_t err_sz) {
+    char tmp[MAX_PATH_LEN], key_tmp[MAX_PATH_LEN] = {0}, old[MAX_PATH_LEN];
+    if (title_is_running(title_id)) {
+        snprintf(err, err_sz, "%s is running. Close the game and try again", title_id);
+        return -1;
+    }
+    if (copy_beside(src, dst, mode, tmp, sizeof(tmp), err, err_sz) < 0) return -1;
+    if (key_src && copy_beside(key_src, key_dst, mode, key_tmp, sizeof(key_tmp), err, err_sz) < 0) {
+        unlink(tmp);
+        return -1;
+    }
+    int keep = key_src && snprintf(old, sizeof(old), "%s.old", tmp) < (int)sizeof(old);
+    if (keep) { unlink(old); keep = link(dst, old) == 0; }
+    int failed = rename(tmp, dst) < 0;
+    if (!failed && key_src && rename(key_tmp, key_dst) < 0) {
+        failed = 1;
+        if (keep) rename(old, dst);
+    }
+    if (failed) {
+        snprintf(err, err_sz, "Cannot replace the installed save (errno %d: %s)", errno, strerror(errno));
+        unlink(tmp);
+        if (key_src) unlink(key_tmp);
+    }
+    if (keep) unlink(old);
+    sync();
+    if (!failed) logprintf("[PManager] Installed %s\n", dst);
+    return failed ? -1 : 0;
+}
+
+/* Call before changing anything inside the open save. */
+static void mount_edit(void) { g_mount_edited = 1; }
+
+/* The open save is a temporary image PManager made from an upload, not an
+ * installed save. Only those may be consumed (moved, deleted) by a route. */
+static int mounted_temp_image(void) {
+    static const char dir[] = "/data/save_files/";
+    const char *name = g_mounted_path + sizeof(dir) - 1;
+    return g_mounted && !g_local_copy[0] && !strncmp(g_mounted_path, dir, sizeof(dir) - 1) &&
+           (!strncmp(name, "_tmp_", 5) || !strncmp(name, "sdimg__tmp_", 11));
+}
+
+/* Copies the edited working copy over the installed save. When that is not
+ * safe the installed save is left alone and the edits go to a folder. */
+#define RECOVERED_DIR "/data/garlic/recovered"
+static int mount_write_back(void) {
+    char why[320] = {0}, stamp[32], kept[MAX_PATH_LEN];
+    struct stat now;
+    if (stat(g_mounted_path, &now) < 0)
+        snprintf(why, sizeof(why), "The installed save is gone");
+    else if (now.st_size != g_mount_original.st_size || now.st_ino != g_mount_original.st_ino ||
+             now.st_mtim.tv_sec != g_mount_original.st_mtim.tv_sec ||
+             now.st_mtim.tv_nsec != g_mount_original.st_mtim.tv_nsec)
+        snprintf(why, sizeof(why), "The game saved again while this save was open");
+    else if (install_save(strncmp(g_mounted_path, "/user/", 6) ? "" : g_mount_title, g_local_copy, g_mounted_path,
+                          NULL, NULL, 0, why, sizeof(why)) == 0)
+        return 0;
+    const char *name = strrchr(g_local_copy, '/') + 1;
+    recursive_mkdir(RECOVERED_DIR);
+    cloud_timestamp(stamp, sizeof(stamp));
+    snprintf(kept, sizeof(kept), "%s/%s_%s_%s", RECOVERED_DIR, stamp, g_mount_title, name);
+    if (rename(g_local_copy, kept) < 0) snprintf(kept, sizeof(kept), "%s", g_local_copy);
+    if (!strncmp(name, "sdimg_", 6)) {   /* a PS4 save is useless without its key */
+        char key[MAX_PATH_LEN], key_kept[MAX_PATH_LEN + 8];
+        snprintf(key, sizeof(key), "/data/save_files/%s.bin", name + 6);
+        snprintf(key_kept, sizeof(key_kept), "%s.bin", kept);
+        if (access(key, F_OK) == 0) copy_file(key, key_kept);
+    }
+    snprintf(g_mount_error, sizeof(g_mount_error),
+             "%s, so your changes were not put in the installed save. They are in %.150s", why, kept);
+    logprintf("[PManager] %s\n", g_mount_error);
+    return -1;
+}
+
+/* %xx decoding only: a plus sign in a file name stays a plus sign. */
+static int url_value(const char *url, const char *key, char *out, size_t cap) {
+    const char *p = strchr(url, '?');
+    size_t key_len = strlen(key), n = 0;
+    while (p && strncmp(p + 1, key, key_len)) p = strchr(p + 1, '&');
+    out[0] = 0;
+    if (!p) return 0;
+    for (p += 1 + key_len; *p && *p != '&'; p++) {
+        if (n + 1 >= cap) { out[0] = 0; return 0; }
+        if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            char hex[3] = {p[1], p[2], 0};
+            out[n++] = (char)strtol(hex, NULL, 16);
+            p += 2;
+        } else out[n++] = *p;
+    }
+    out[n] = 0;
+    return n > 0 && strlen(out) == n;
+}
+
+/* The name= of a file inside the open save. 0 when it is missing or would
+ * lead outside the save. */
+#define BAD_FILE_NAME "{\"error\":\"Missing or invalid file name\"}"
+static int url_file_name(const char *url, char *out, size_t cap) {
+    if (!url_value(url, "name=", out, cap)) return 0;
+    for (const char *p = out;; p++) {
+        size_t len = strcspn(p, "/");
+        if (!len || (len == 1 && p[0] == '.') || (len == 2 && !strncmp(p, "..", 2))) { out[0] = 0; return 0; }
+        p += len;
+        if (!*p) return 1;
+    }
+}
+
+/* The save= of a request is the path shown in the save list. A position in
+ * the list is not accepted: the list changes when a save is added or deleted,
+ * and the same number would then mean another save. -1 when it is gone. */
+#define SAVE_GONE "{\"error\":\"This save was not found. Refresh the list and try again\"}"
+static int save_from_url(const char *url) {
+    char path[MAX_PATH_LEN];
+    if (!url_value(url, "save=", path, sizeof(path))) return -1;
+    scan_saves();
+    for (int i = 0; i < g_save_count; i++)
+        if (!strcmp(g_saves[i].path, path)) return i;
+    return -1;
+}
+
  /* ── Recursive directory copy ───────────────────────────────────── */
  static int copy_dir_recursive_impl(const char *src, const char *dst, int skip_sidecar) {
      if (mkdir(dst,0777) < 0 && errno != EEXIST) return -1;
@@ -1742,9 +1928,9 @@ static void socket_timeout(int fd, int seconds) {
  /* ── Mount / unmount ────────────────────────────────────────────── */
  /* Protected metadata I/O lives in CMP/ps5param.c. */
 
- static int mount_save(int idx) {
+ static int mount_save_image(int idx) {
      g_mount_error[0] = 0;
-     g_mount_discard_changes = 0;
+     g_mount_edited = 0;
      if (g_mounted) return -1;
      ps5param_clear_cache(); g_image_fresh = 0;
      if (idx < 0 || idx >= g_save_count) return -2;
@@ -1785,6 +1971,9 @@ static void socket_timeout(int fd, int seconds) {
          snprintf(g_local_copy, sizeof(g_local_copy), "/data/save_files/%s", s->save_name);
          logprintf("[PManager] Copying %s -> %s\n", s->path, g_local_copy);
          mkdir("/data/save_files", 0777);
+         memset(&g_mount_original, 0, sizeof(g_mount_original));
+         stat(s->path, &g_mount_original);
+         snprintf(g_mount_title, sizeof(g_mount_title), "%s", s->title_id);
          if (copy_file(s->path, g_local_copy) < 0) {
              logprintf("[PManager] Copy failed (errno %d: %s)\n", errno, strerror(errno));
              return -3;
@@ -1946,36 +2135,49 @@ static void socket_timeout(int fd, int seconds) {
      return ret;
  }
 
+ static int mount_save(int idx) {
+     int was_mounted = g_mounted, ret = mount_save_image(idx);
+     if (ret < 0 && !was_mounted && g_local_copy[0]) {
+         unlink(g_local_copy);
+         g_local_copy[0] = 0;
+     }
+     return ret;
+ }
+
+ /* Closes the open save. Negative with g_mounted still set: it could not be
+  * closed. Negative with g_mounted cleared: closed, but the edits could not go
+  * into the installed save (g_mount_error says where they are). */
  int unmount_save(void) {
      if (!g_mounted) return -1;
+     int result = 0;
 
-     UmountOpt uopt;
-     memset(&uopt, 0, sizeof(uopt));
-     sceFsInitUmountSaveDataOpt(&uopt);
-     int ret = sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
-     if (ret < 0) {
-         logprintf("[PManager] Native save unmount failed: 0x%x\n",ret);
-         return ret;
+     if (g_mounted_path[0]) {   /* a decrypted USB folder is browsed in place, not mounted */
+         UmountOpt uopt;
+         memset(&uopt, 0, sizeof(uopt));
+         sceFsInitUmountSaveDataOpt(&uopt);
+         int ret = sceFsUmountSaveData(&uopt, g_mount_point, 0, 0);
+         if (ret < 0) {
+             snprintf(g_mount_error, sizeof(g_mount_error), "The PS5 could not close the save (0x%x)", (unsigned)ret);
+             logprintf("[PManager] Native save unmount failed: 0x%x\n",ret);
+             return ret;
+         }
      }
      sync();
 
-     /* Read-only backup mounts discard the temporary image instead of copying it back. */
-     if (g_local_copy[0] && g_mounted_path[0]) {
-         if (!g_mount_discard_changes) {
-             logprintf("[PManager] Copying back %s -> %s\n", g_local_copy, g_mounted_path);
-             copy_file(g_local_copy, g_mounted_path);
-         }
-         unlink(g_local_copy);
+     /* The installed save is touched only when something in it was edited. */
+     if (g_local_copy[0] && !g_mount_keep_copy) {
+         if (g_mount_edited && mount_write_back() < 0) result = -20;
+         else unlink(g_local_copy);
      }
 
      g_mounted = 0;
      g_mounted_idx = -1;
-     g_mount_discard_changes = 0;
+     g_mount_edited = 0;
      g_mounted_path[0] = 0;
      g_mount_point[0] = 0;
      g_local_copy[0] = 0;
      ps5param_clear_cache(); g_image_fresh = 0;
-     return 0;
+     return result;
  }
 
  /* ── Mount by path (for uploaded files already on /data/) ──────── */
@@ -3276,12 +3478,12 @@ static void socket_timeout(int fd, int seconds) {
      return 0;
  }
 
- static void zip_send_files(int sock, const zip_file_t *files, int nfiles, char *iobuf) {
+ static int zip_send_files(int sock, const zip_file_t *files, int nfiles, char *iobuf) {
      zip_sink_t sink;
      sink.write = socket_zip_write;
      sink.ctx = &sock;
      sink.bytes = 0;
-     zip_write_files(&sink, files, nfiles, iobuf);
+     return zip_write_files(&sink, files, nfiles, iobuf);
  }
 
  typedef struct {
@@ -3810,7 +4012,6 @@ static int cloud_collect_title_files(const char *title_id, const char *uid, zip_
              snprintf(err, err_sz, "Cannot mount %s for decrypted backup", g_saves[i].save_name);
              goto fail;
          }
-         g_mount_discard_changes = 1;
          char save_dir[MAX_PATH_LEN];
          if (uid[0])
             snprintf(save_dir, sizeof(save_dir), "%s/%s", stage_root, g_saves[i].save_name);
@@ -3936,12 +4137,12 @@ static int cloud_collect_title_files(const char *title_id, const char *uid, zip_
      return 0;
  }
 
- static int cloud_package_single(int idx, char *iobuf, mem_buf_t *out,
+ static int cloud_package_single(const char *url, char *iobuf, mem_buf_t *out,
                                  char *filename, size_t filename_sz,
                                  char *err, size_t err_sz) {
-     scan_saves();
-     if (idx < 0 || idx >= g_save_count || g_saves[idx].is_usb) {
-         snprintf(err, err_sz, "Invalid system save index");
+     int idx = save_from_url(url);
+     if (idx < 0 || g_saves[idx].is_usb) {
+         snprintf(err, err_sz, "This save was not found. Refresh the list and try again");
          return -1;
      }
      save_entry_t *s = &g_saves[idx];
@@ -5008,7 +5209,7 @@ static void *upload_task(void *arg) {
              if (collected == 0) {
                  char stamp[32];
                  cloud_timestamp(stamp, sizeof(stamp));
-                 cloud_remote_dir(&cfg, job->title_id, "all", remote_dir, sizeof(remote_dir));
+                 cloud_remote_dir(&cfg, job->title_id, job->user_id[0] ? job->user_id : "all", remote_dir, sizeof(remote_dir));
                  snprintf(remote_name, sizeof(remote_name), "%s_%s_all_%s.zip", stamp, job->title_id,
                           decrypted_auto ? "dec" : "enc");
                  sanitize_filename(remote_name);
@@ -5081,7 +5282,8 @@ static void *upload_task(void *arg) {
         char target_err[256] = {0};
         char step_msg[128] = {0};
         const char *target_title = job->is_title ? job->title_id : job->save.title_id;
-        const char *target_user = job->is_title ? "all" : job->save.user_id;
+        /* One folder per user, or "keep last N" of one user would delete another's. */
+        const char *target_user = !job->is_title ? job->save.user_id : job->user_id[0] ? job->user_id : "all";
         int drive_queue_enabled = job->auto_job && cfg.targets.drive_enabled &&
                                   cfg.auto_backup.queue_for_browser_drive &&
                                   job->is_title && strcmp(cfg.drive.mode, "browser") == 0 &&
@@ -6997,10 +7199,7 @@ static void cloud_send_pending(int sock) {
  }
 
  static void cloud_begin_upload_save(int sock, const char *url) {
-     int idx = -1;
      char mode[16] = "enc";
-     char *p = strstr(url, "idx=");
-     if (p) idx = atoi(p + 4);
      char *mp = strstr(url, "mode=");
      if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
      if (strcmp(mode, "enc") != 0) {
@@ -7011,10 +7210,10 @@ static void cloud_send_pending(int sock) {
      save_entry_t save;
      memset(&save, 0, sizeof(save));
      pthread_mutex_lock(&g_mtx);
-     scan_saves();
-     if (idx < 0 || idx >= g_save_count || g_saves[idx].is_usb) {
+     int idx = save_from_url(url);
+     if (idx < 0 || g_saves[idx].is_usb) {
          pthread_mutex_unlock(&g_mtx);
-         http_json(sock, "{\"error\":\"Invalid system save index\"}");
+         http_json(sock, SAVE_GONE);
          return;
      }
      save = g_saves[idx];
@@ -7042,6 +7241,41 @@ static void cloud_send_pending(int sock) {
   * Native unmount failure keeps the image and job blocked for an explicit retry. */
 
  /* CMP shutdown HTTP hooks: CMP/lifecycle.c. */
+
+ /* Why the open save could not be opened or closed. */
+ static void http_mount_error(int sock) {
+     char text[1024], json[1200];
+     json_escape(g_mount_error, text, sizeof(text));
+     snprintf(json, sizeof(json), "{\"ok\":false,\"mounted\":%s,\"error\":\"%s\"}", g_mounted ? "true" : "false", text);
+     http_json(sock, json);
+ }
+
+ static void http_install_error(int sock, const char *why) {
+     char text[512], json[640];
+     logprintf("[PManager] Import stopped, the installed save was not changed: %s\n", why);
+     json_escape(why, text, sizeof(text));
+     snprintf(json, sizeof(json), "{\"error\":\"%s. The installed save was not changed\"}", text);
+     http_json(sock, json);
+ }
+
+ /* The temporary image of the previous upload may still be mounted, and
+  * writing over a mounted image can bring the console down. Close it first.
+  * A key left from an earlier upload must not be used either. */
+ static int open_web_image(int sock, const char *path, const char *key) {
+     if (g_mounted && unmount_save() < 0) {
+         http_mount_error(sock);
+         /* Take the rest of the upload, or the browser reports a broken
+          * connection instead of showing the reason. */
+         char rest[4096];
+         while (recv(sock, rest, sizeof(rest), 0) > 0) {}
+         return -1;
+     }
+     unlink(path);
+     if (key) unlink(key);
+     int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+     if (fd < 0) http_json(sock, "{\"error\":\"Cannot create temp file\"}");
+     return fd;
+ }
  static int discard_web_transfer(const char *base, char *error, size_t cap) {
      static const char *names[]={"_tmp_key.bin","_tmp_dec.bin","sdimg__tmp_dec",
                                 "_tmp_dec","_tmp_enc.bin","_tmp_enc"};
@@ -7274,6 +7508,20 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return NULL;
      }
 
+     static const char *const changing[] = {
+         "write_file", "patch_file", "delete_file", "upload_file", "upload", "upload_key", "editor/open",
+         "editor/patch", "editor/save", "editor/close", "regen_sfo", "mount", "mount_copy", "unmount", "delete_save",
+         "delete_title", "import_encrypted", "import_usb_save", "import_finish", "decrypt_upload", "encrypt_upload",
+         "create_pfs", "resign", "download_new", "dump_usb", "dump_title_usb", "dump_title_dec_usb",
+     };
+     size_t route_len = strcspn(url + 5, "?");
+     for (size_t i = 0; i < sizeof(changing) / sizeof(*changing); i++)
+         if (strlen(changing[i]) == route_len && !strncmp(url + 5, changing[i], route_len) && !pm_request(req)) {
+             http_json(sock, "{\"error\":\"Request refused. Reload this page and try again\"}");
+             close(sock);
+             return NULL;
+         }
+
      /* Tagged jobs, including stale or malformed IDs, must be checked before
       * any native or read-only fast path can bypass their job restrictions. */
      uint64_t early_job_id = 0;
@@ -7282,21 +7530,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      /* Read-only file download — no lock needed */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/download_file", 18) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); close(sock); return NULL; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r && *r != '&') {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name\"}"); close(sock); return NULL; }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
+         if (!name_ok) { http_json(sock, BAD_FILE_NAME); close(sock); return NULL; }
          if (ps5param_is_sfo_name(fname)) goto mounted_file_request;
          char filepath[MAX_PATH_LEN];
          snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, fname);
@@ -7623,24 +7859,12 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      /* GET /api/file_exists?name=... */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/file_exists", 16) == 0) {
          if (!g_mounted) { http_json(sock, "{\"exists\":false}"); return; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r) {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
          char filepath[MAX_PATH_LEN];
          snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, fname);
          struct stat st;
-         int exists = (stat(filepath, &st) == 0 && S_ISREG(st.st_mode));
+         int exists = name_ok && stat(filepath, &st) == 0 && S_ISREG(st.st_mode);
          char json[128];
          snprintf(json, sizeof(json), "{\"exists\":%s}", exists ? "true" : "false");
          http_json(sock, json);
@@ -7650,21 +7874,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      /* GET /api/download_file?name=<path> -> download single file from mounted save */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/download_file", 18) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r && *r != '&') {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name\"}"); return; }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
+         if (!name_ok) { http_json(sock, BAD_FILE_NAME); return; }
          char filepath[MAX_PATH_LEN];
          snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, fname);
          int serve_blob = ps5param_cached_for_mount(g_mount_point) && ps5param_is_sfo_name(fname);
@@ -7712,23 +7924,12 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      /* GET /api/delete_file?name=<path> -> delete file from mounted save */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/delete_file", 16) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r && *r != '&') {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name\"}"); return; }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
+         if (!name_ok) { http_json(sock, BAD_FILE_NAME); return; }
          char filepath[MAX_PATH_LEN];
          snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, fname);
+         mount_edit();
          if (unlink(filepath) < 0) {
              http_json(sock, "{\"error\":\"Delete failed\"}"); return;
          }
@@ -7741,21 +7942,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      /* GET /api/read_file?name=<path>&offset=N&length=N -> read chunk as base64 JSON */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/read_file", 14) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r && *r != '&') {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name\"}"); return; }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
+         if (!name_ok) { http_json(sock, BAD_FILE_NAME); return; }
 
          /* Parse optional offset and length */
          off_t req_off = 0;
@@ -7805,21 +7994,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      /* POST /api/write_file?name=<path> -> write base64 JSON body to file */
      if (strcmp(method, "POST") == 0 && strncmp(url, "/api/write_file", 15) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r && *r != '&') {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name\"}"); return; }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
+         if (!name_ok) { http_json(sock, BAD_FILE_NAME); return; }
 
          /* Read POST body */
          char *cl_hdr = strcasestr(req, "Content-Length:");
@@ -7852,6 +8029,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
 
          char filepath[MAX_PATH_LEN];
          snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, fname);
+         mount_edit();
          int fd = open(filepath, O_CREAT | O_WRONLY | O_TRUNC, 0777);
          if (fd < 0) { free(dec); http_json(sock, "{\"error\":\"Cannot write file\"}"); return; }
          write(fd, dec, dec_len);
@@ -7868,21 +8046,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      /* POST /api/patch_file?name=<path>&offset=N&length=N -> patch bytes in file */
      if (strcmp(method, "POST") == 0 && strncmp(url, "/api/patch_file", 15) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r && *r != '&') {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name\"}"); return; }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
+         if (!name_ok) { http_json(sock, BAD_FILE_NAME); return; }
 
          off_t patch_off = 0;
          char *op = strstr(url, "offset=");
@@ -7919,6 +8085,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
 
          char filepath[MAX_PATH_LEN];
          snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, fname);
+         mount_edit();
          int fd = open(filepath, O_WRONLY);
          if (fd < 0) { free(dec); http_json(sock, "{\"error\":\"Cannot open file\"}"); return; }
          ssize_t written = pwrite(fd, dec, dec_len, patch_off);
@@ -8107,15 +8274,13 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return;
      }
 
-     /* GET /api/mount?idx=N */
+     /* GET /api/mount?save=<path> */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/mount", 10) == 0) {
-         if (g_mounted) unmount_save();
+         if (g_mounted && unmount_save() < 0) { http_mount_error(sock); return; }
 
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         if (idx < 0 || idx >= g_save_count) {
-             http_json(sock, "{\"error\":\"Invalid index\"}"); return;
+         int idx = save_from_url(url);
+         if (idx < 0) {
+             http_json(sock, SAVE_GONE); return;
          }
 
          /* Check if this is a decrypted folder (USB) — just list contents, no mount */
@@ -8296,6 +8461,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          if (ps5param_cached_for_mount(g_mount_point)) {
              char real_sfo_path[MAX_PATH_LEN];
              snprintf(real_sfo_path, sizeof(real_sfo_path), "%s/sce_sys/param.sfo", g_mount_point);
+             mount_edit();
              if (install_sfo_file(real_sfo_path, ps5param_cache_data(), ps5param_cache_size()) == 0) {
                  cache_params_hmac_mem(ps5param_cache_data(), ps5param_cache_size());
                  sfo_info_t si;
@@ -8420,6 +8586,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
                    lookup_tid, lookup_dir,
                    main_title ? main_title : "", (long long)account_id_db, db_user_id);
 
+         mount_edit();
          generate_sfo(sfo_path, lookup_tid, lookup_dir,
                       main_title ? main_title : lookup_tid,
                       sub_title ? sub_title : "",
@@ -8448,14 +8615,11 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return;
      }
 
-     /* GET /api/download_raw?idx=N -> stream raw save image (no mount needed) */
+     /* GET /api/download_raw?save=<path> -> stream raw save image (no mount needed) */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/download_raw", 17) == 0) {
-         scan_saves();
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         if (idx < 0 || idx >= g_save_count) {
-             http_json(sock, "{\"error\":\"Invalid index\"}");
+         int idx = save_from_url(url);
+         if (idx < 0) {
+             http_json(sock, SAVE_GONE);
              return;
          }
          save_entry_t *s = &g_saves[idx];
@@ -8556,17 +8720,15 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return;
      }
 
-     /* GET /api/dump_usb?idx=N&usb=U -> mount, copy decrypted files to USB, unmount */
+     /* GET /api/dump_usb?save=<path>&usb=U -> mount, copy decrypted files to USB, unmount */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/dump_usb", 13) == 0) {
          scan_saves();
-         int idx = -1, usb_num = 0;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         p = strstr(url, "usb=");
+         int idx = save_from_url(url), usb_num = 0;
+         char *p = strstr(url, "usb=");
          if (p) usb_num = atoi(p + 4);
          if (usb_num < 0 || usb_num > 7) usb_num = 0;
-         if (idx < 0 || idx >= g_save_count) {
-             http_json(sock, "{\"error\":\"Invalid index\"}"); return;
+         if (idx < 0) {
+             http_json(sock, SAVE_GONE); return;
          }
          save_entry_t *s = &g_saves[idx];
          pid_t rpid = getpid();
@@ -8631,10 +8793,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      if (strcmp(method, "GET") == 0 && strcmp(url, "/api/unmount") == 0) {
          if (!g_mounted) { http_json(sock,"{\"ok\":true,\"already_unmounted\":true}"); return; }
          int ret = unmount_save();
-         char json[192];
-         if (ret < 0) snprintf(json,sizeof(json),"{\"ok\":false,\"error\":\"Native unmount failed (result=%d); mount retained\"}",ret);
-         else snprintf(json,sizeof(json),"{\"ok\":true}");
-         http_json(sock,json); return;
+         if (ret < 0) http_mount_error(sock);
+         else http_json(sock,"{\"ok\":true}");
+         return;
      }
 
      /* GET /api/log */
@@ -8651,21 +8812,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      /* GET /api/editor/open?name=<path> — load file into server memory */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/editor/open", 16) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             char *r = fname, *w = fname;
-             while (*r && *r != '&') {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name\"}"); return; }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
+         if (!name_ok) { http_json(sock, BAD_FILE_NAME); return; }
 
          /* Close previous editor buffer */
          if (g_ed_buf) { free(g_ed_buf); g_ed_buf = NULL; }
@@ -8782,6 +8931,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          }
          char filepath[MAX_PATH_LEN];
          snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, g_ed_name);
+         mount_edit();
          int fd = open(filepath, O_CREAT | O_WRONLY | O_TRUNC, 0777);
          if (fd < 0) { http_json(sock, "{\"error\":\"Cannot write file\"}"); return; }
          garlic_upload_t u = {.expected=g_ed_size, .received=g_ed_size, .crc=UINT32_C(0xffffffff)};
@@ -8885,15 +9035,11 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return;
      }
 
-     /* GET /api/cloud/package?idx=N -> encrypted ZIP for browser Drive upload */
+     /* GET /api/cloud/package?save=<path> -> encrypted ZIP for browser Drive upload */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/package", 18) == 0) {
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-
          mem_buf_t pkg;
          char filename[256], err[256] = {0};
-         if (cloud_package_single(idx, iobuf, &pkg, filename, sizeof(filename), err, sizeof(err)) < 0) {
+         if (cloud_package_single(url, iobuf, &pkg, filename, sizeof(filename), err, sizeof(err)) < 0) {
              char eesc[512], json[768];
              json_escape(err, eesc, sizeof(eesc));
              snprintf(json, sizeof(json), "{\"error\":\"%s\"}", eesc);
@@ -8943,12 +9089,10 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return;
      }
 
-     /* GET /api/cloud/upload?idx=N&mode=enc -> FTP encrypted single-save backup */
+     /* GET /api/cloud/upload?save=<path>&mode=enc -> FTP encrypted single-save backup */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/cloud/upload", 17) == 0) {
-         int idx = -1;
+         int idx = save_from_url(url);
          char mode[16] = "enc";
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
          char *mp = strstr(url, "mode=");
          if (mp) url_param_decode(mp + 5, mode, sizeof(mode));
          if (strcmp(mode, "enc") != 0) {
@@ -8956,9 +9100,8 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
              return;
          }
 
-         scan_saves();
-         if (idx < 0 || idx >= g_save_count || g_saves[idx].is_usb) {
-             http_json(sock, "{\"error\":\"Invalid system save index\"}");
+         if (idx < 0 || g_saves[idx].is_usb) {
+             http_json(sock, SAVE_GONE);
              return;
          }
 
@@ -9038,8 +9181,8 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          mkdir("/data/save_files", 0777);
          int is_ps4_dec = (strstr(url, "ps4=1") != NULL);
          const char *tmp = is_ps4_dec ? "/data/save_files/sdimg__tmp_dec" : "/data/save_files/_tmp_dec";
-         int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
-         if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create temp file\"}"); return; }
+         int fd = open_web_image(sock, tmp, is_ps4_dec ? "/data/save_files/_tmp_dec.bin" : NULL);
+         if (fd < 0) return;
          if (body_in_buf > clen) body_in_buf = clen;
          if(receive_web_image(sock,fd,tmp,body_start,body_in_buf,clen,iobuf)<0)return;
          size_t received=clen;
@@ -9097,20 +9240,11 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          int is_ps4_imp = (strstr(url, "ps4=1") != NULL);
          mkdir("/data/save_files", 0777);
          const char *tmp = is_ps4_imp ? "/data/save_files/sdimg__tmp_import" : "/data/save_files/_tmp_import";
-         int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
-         if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create temp file\"}"); return; }
+         int fd = open_web_image(sock, tmp, is_ps4_imp ? "/data/save_files/_tmp_import.bin" : NULL);
+         if (fd < 0) return;
          if (body_in_buf > clen) body_in_buf = clen;
-         write(fd, body_start, body_in_buf);
-         size_t received = body_in_buf;
-         while (received < clen) {
-             char *buf = iobuf;
-             size_t want = BUF_SIZE < (clen - received) ? BUF_SIZE : (clen - received);
-             ssize_t r = recv_all(sock, buf, want);
-             if (r <= 0) break;
-             write(fd, buf, r);
-             received += r;
-         }
-         close(fd);
+         if (receive_web_image(sock, fd, tmp, body_start, body_in_buf, clen, iobuf) < 0) return;
+         size_t received = clen;
          logprintf("[PManager] import_encrypted: received %zu bytes (ps4=%d)\n", received, is_ps4_imp);
 
          /* For PS4, rename uploaded key to match */
@@ -9617,22 +9751,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      if (strcmp(method, "POST") == 0 && strncmp(url, "/api/upload_file", 16) == 0) {
          if (!g_mounted) { http_json(sock, "{\"error\":\"No save mounted\"}"); return; }
 
-         char fname[512] = {0};
-         char *np = strstr(url, "name=");
-         if (np) {
-             strncpy(fname, np + 5, sizeof(fname) - 1);
-             /* URL-decode %xx sequences */
-             char *r = fname, *w = fname;
-             while (*r) {
-                 if (*r == '%' && r[1] && r[2]) {
-                     char hex[3] = {r[1], r[2], 0};
-                     *w++ = (char)strtol(hex, NULL, 16);
-                     r += 3;
-                 } else { *w++ = *r++; }
-             }
-             *w = 0;
-         }
-         if (!fname[0]) { http_json(sock, "{\"error\":\"Missing name param\"}"); return; }
+         char fname[512];
+         int name_ok = url_file_name(url, fname, sizeof(fname));
+         if (!name_ok) { http_json(sock, BAD_FILE_NAME); return; }
          if (!chives_path_safe(fname) || chives_is_sidecar(fname)) {
              http_json(sock,"{\"error\":\"chives.json is metadata and cannot be uploaded into PFS\"}"); return;
          }
@@ -9654,6 +9775,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          snprintf(filepath, sizeof(filepath), "%s/%s", g_mount_point, fname);
 
          /* Create parent dirs */
+         mount_edit();
          char *slash = filepath + strlen(g_mount_point) + 1;
          while ((slash = strchr(slash, '/')) != NULL) {
              *slash = 0; mkdir(filepath, 0777); chown(filepath,owner,0); *slash = '/'; slash++;
@@ -9761,6 +9883,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
              received += r;
          }
 
+         mount_edit();
          int files = extract_zip(g_mount_point, body, received);
          free(body);
          if (received != clen || files < 0) {
@@ -9993,15 +10116,13 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return;
      }
 
-     /* GET /api/mount_copy?idx=N -> copy save, mount, clear contents */
+     /* GET /api/mount_copy?save=<path> -> copy save, mount, clear contents */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/mount_copy", 15) == 0) {
          if (g_mounted) unmount_save();
 
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         if (idx < 0 || idx >= g_save_count) {
-             http_json(sock, "{\"error\":\"Invalid index\"}"); return;
+         int idx = save_from_url(url);
+         if (idx < 0) {
+             http_json(sock, SAVE_GONE); return;
          }
 
          save_entry_t *s = &g_saves[idx];
@@ -10040,6 +10161,10 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/download_new", 17) == 0) {
          if (!g_mounted) {
              http_json(sock, "{\"error\":\"No save mounted\"}"); return;
+         }
+
+         if (!mounted_temp_image()) {
+             http_json(sock, "{\"error\":\"The open save is not a new image. Encrypt the files again\"}"); return;
          }
 
          uint8_t new_aid[8];
@@ -10162,7 +10287,10 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
                  "Access-Control-Allow-Origin: *\r\n"
                  "Connection: close\r\n\r\n", zip_name);
              send(sock, hdr, hlen, 0);
-             zip_send_files(sock, zfiles, 2, iobuf);
+             if (zip_send_files(sock, zfiles, 2, iobuf) < 0) {
+                 logprintf("[PManager] The download was cut off. The new save is still at %s\n", tmp_path);
+                 return;
+             }
              unlink(tmp_path);
              unlink(bin_tmp);
          } else {
@@ -10181,7 +10309,10 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
                  ps5param_warning()[0] ? "X-Garlic-Warning: " : "",
                  ps5param_warning(), ps5param_warning()[0] ? "\r\n" : "");
              send(sock, hdr, hlen, 0);
-             zip_send_files(sock,zfiles,1,iobuf);
+             if (zip_send_files(sock,zfiles,1,iobuf) < 0) {
+                 logprintf("[PManager] The download was cut off. The new save is still at %s\n", tmp_path);
+                 return;
+             }
              unlink(tmp_path);
          }
          return;
@@ -10235,20 +10366,11 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          const char *tmp = "/data/save_files/_tmp_resign";
          /* PS4: name as sdimg_ so mount_by_path detects it */
          if (is_ps4) tmp = "/data/save_files/sdimg__tmp_resign";
-         int fd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC, 0755);
-         if (fd < 0) { http_json(sock, "{\"error\":\"Cannot create temp file\"}"); return; }
+         int fd = open_web_image(sock, tmp, is_ps4 ? "/data/save_files/_tmp_resign.bin" : NULL);
+         if (fd < 0) return;
          if (body_in_buf > clen) body_in_buf = clen;
-         write(fd, body_start, body_in_buf);
-         size_t received = body_in_buf;
-         while (received < clen) {
-             char *buf = iobuf;
-             size_t want = BUF_SIZE < (clen - received) ? BUF_SIZE : (clen - received);
-             ssize_t r = recv_all(sock, buf, want);
-             if (r <= 0) break;
-             write(fd, buf, r);
-             received += r;
-         }
-         close(fd);
+         if (receive_web_image(sock, fd, tmp, body_start, body_in_buf, clen, iobuf) < 0) return;
+         size_t received = clen;
          logprintf("[PManager] resign: received %zu bytes (ps4=%d)\n", received, is_ps4);
 
          /* For PS4: rename uploaded .bin key to match image name */
@@ -10396,16 +10518,14 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return;
      }
 
-     /* GET /api/import_usb_save?idx=N&uid=<hex> -> import decrypted USB save to system */
+     /* GET /api/import_usb_save?save=<path>&uid=<hex> -> import decrypted USB save to system */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/import_usb_save", 20) == 0) {
-         scan_saves();
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         if (idx < 0 || idx >= g_save_count) {
-             http_json(sock, "{\"error\":\"Invalid index\"}"); return;
+         int idx = save_from_url(url);
+         if (idx < 0) {
+             http_json(sock, SAVE_GONE); return;
          }
          save_entry_t *s = &g_saves[idx];
+         if (!s->is_usb) { http_json(sock, "{\"error\":\"Only saves on a USB drive can be imported\"}"); return; }
 
          /* Check if encrypted file or decrypted folder */
          struct stat path_st;
@@ -10550,7 +10670,9 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
 
              /* Save path before unmount */
              char tmp_path[MAX_PATH_LEN];
-             snprintf(tmp_path, sizeof(tmp_path), "%s", g_mounted_path);
+             /* The working copy is what gets signed and installed; the file on
+              * the drive is never changed. */
+             snprintf(tmp_path, sizeof(tmp_path), "%s", g_local_copy);
              /* PS5: capture the resigned SFO for the image's header blob */
              uint8_t usb_sfo[0x8000];
              uint32_t usb_sfo_len = 0;
@@ -10561,12 +10683,16 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
                  }
                  usb_sfo_len = (uint32_t)sn;
              }
-             if (unmount_save() < 0) {
+             g_mount_keep_copy = 1;
+             int closed = unmount_save();
+             g_mount_keep_copy = 0;
+             if (closed < 0) {
                  http_json(sock, "{\"error\":\"Native save finalization failed; save was not installed\"}"); return;
              }
              if (usb_sfo_len) {
                  int wr = finalize_ps5_sfo(tmp_path, usb_sfo, usb_sfo_len, 0);
                  if (wr < 0) {
+                     unlink(tmp_path);
                      http_ps5param_failure(sock); return;
                  } else
                      logprintf("[PManager] PS5PARAM: finalized imported param.sfo (%u B)\n",
@@ -10580,28 +10706,16 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
              snprintf(sd_dst, sizeof(sd_dst), "%s/sdimg_%s", sd_dir, sfo.dir_name);
              recursive_mkdir(sd_dir);
 
-             int from_usb = (strncmp(tmp_path, "/mnt/usb", 8) == 0);
-             if (copy_file(tmp_path, sd_dst) < 0) {
-                 if (!from_usb) unlink(tmp_path);
+             char bin_src[MAX_PATH_LEN], bin_dst[MAX_PATH_LEN], why[256] = {0};
+             int has_key = g_enc_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0;
+             snprintf(bin_src, sizeof(bin_src), "/data/save_files/%s.bin", s->save_name + (has_key ? 6 : 0));
+             snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
+             int installed = install_save(sfo.title_id, tmp_path, sd_dst, has_key ? bin_src : NULL, bin_dst,
+                                          0644, why, sizeof(why));
+             unlink(tmp_path);
+             if (installed < 0) {
                  if (icon_tmp[0]) unlink(icon_tmp);
-                 http_json(sock, "{\"error\":\"Failed to copy save\"}"); return;
-             }
-             if (!from_usb) unlink(tmp_path);
-             chmod(sd_dst, 0644);
-
-             /* PS4: copy .bin key */
-             if (g_enc_ps4 && strncmp(s->save_name, "sdimg_", 6) == 0) {
-                 const char *savename = s->save_name + 6;
-                 char src_dir[MAX_PATH_LEN];
-                 strncpy(src_dir, s->path, sizeof(src_dir) - 1);
-                 src_dir[sizeof(src_dir) - 1] = 0;
-                 char *sl = strrchr(src_dir, '/');
-                 if (sl) *(sl + 1) = 0;
-                 char bin_src[MAX_PATH_LEN], bin_dst[MAX_PATH_LEN];
-                 snprintf(bin_src, sizeof(bin_src), "%s%s.bin", src_dir, savename);
-                 snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
-                 struct stat bst;
-                 if (stat(bin_src, &bst) == 0) copy_file(bin_src, bin_dst);
+                 http_install_error(sock, why); return;
              }
 
              /* Copy icon */
@@ -11044,24 +11158,22 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          snprintf(sd_dst, sizeof(sd_dst), "%s/sdimg_%s", sd_dir, sfo.dir_name);
          recursive_mkdir(sd_dir);
 
-         if (copy_file(tmp, sd_dst) < 0) {
-             unlink(tmp);
-             if (icon_tmp[0]) unlink(icon_tmp);
-             http_json(sock, "{\"error\":\"Failed to copy save\"}"); return;
-         }
-         unlink(tmp);
-         chmod(sd_dst, 0644);
-
-         /* PS4: write .bin sealed key companion */
+         char bin_dst[MAX_PATH_LEN], why[256] = {0};
+         const char *bin_src = "/data/save_files/_tmp_usb_import.bin";
+         snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
          if (is_ps4) {
-             char bin_dst[MAX_PATH_LEN];
-             snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
-             int bfd = open(bin_dst, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-             if (bfd >= 0) {
-                 write(bfd, g_sealed_key, 96);
-                 close(bfd);
-                 logprintf("[PManager] import_usb: wrote PS4 .bin key -> %s\n", bin_dst);
-             }
+             int bfd = open(bin_src, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+             int wrote = bfd >= 0 && write(bfd, g_sealed_key, 96) == 96;
+             if (bfd >= 0) close(bfd);
+             if (!wrote) snprintf(why, sizeof(why), "Cannot write the PS4 key");
+         }
+         int installed = why[0] ? -1 : install_save(sfo.title_id, tmp, sd_dst, is_ps4 ? bin_src : NULL, bin_dst,
+                                                    0644, why, sizeof(why));
+         unlink(tmp);
+         if (is_ps4) unlink(bin_src);
+         if (installed < 0) {
+             if (icon_tmp[0]) unlink(icon_tmp);
+             http_install_error(sock, why); return;
          }
 
          /* Copy icon */
@@ -11174,6 +11286,10 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/import_finish", 18) == 0) {
          if (!g_mounted) {
              http_json(sock, "{\"error\":\"No save mounted\"}"); return;
+         }
+
+         if (!mounted_temp_image()) {
+             http_json(sock, "{\"error\":\"The open save is already installed. Upload the save to import again\"}"); return;
          }
 
          /* Parse param.sfo from mounted save */
@@ -11411,34 +11527,16 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          recursive_mkdir(sd_dir);
 
          /* Copy encrypted image to final location */
-         int from_usb = (strncmp(tmp_path, "/mnt/usb", 8) == 0);
-         logprintf("[PManager] import: copying %s -> %s\n", tmp_path, sd_dst);
-         if (copy_file(tmp_path, sd_dst) < 0) {
-             if (!from_usb) unlink(tmp_path);
+         const char *bin_src = "/data/save_files/_tmp_import.bin";
+         char bin_dst[MAX_PATH_LEN], why[256] = {0};
+         snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
+         int installed = install_save(sfo.title_id, tmp_path, sd_dst, g_enc_ps4 ? bin_src : NULL, bin_dst,
+                                      0644, why, sizeof(why));
+         unlink(tmp_path);
+         if (g_enc_ps4) unlink(bin_src);
+         if (installed < 0) {
              if (icon_tmp[0]) unlink(icon_tmp);
-             http_json(sock, "{\"error\":\"Failed to copy save to destination\"}");
-             return;
-         }
-         if (!from_usb) unlink(tmp_path);
-         chmod(sd_dst, 0644);
-
-         /* PS4: also copy the .bin sealed key companion */
-         if (g_enc_ps4) {
-             char bin_src[MAX_PATH_LEN], bin_dst[MAX_PATH_LEN];
-             /* tmp_path was like /data/save_files/sdimg__tmp_import
-              * .bin is at /data/save_files/_tmp_import.bin */
-             snprintf(bin_src, sizeof(bin_src), "/data/save_files/_tmp_import.bin");
-             snprintf(bin_dst, sizeof(bin_dst), "%s/%s.bin", sd_dir, sfo.dir_name);
-             if (copy_file(bin_src, bin_dst) == 0) {
-                 chmod(bin_dst, 0644);
-                 logprintf("[PManager] import: PS4 .bin key -> %s\n", bin_dst);
-             } else {
-                 logprintf("[PManager] import: failed to copy .bin key %s -> %s (errno=%d)\n", bin_src, bin_dst, errno);
-                 if (icon_tmp[0]) unlink(icon_tmp);
-                 http_json(sock, "{\"error\":\"PS4 save image copied but companion key installation failed. Import is incomplete; re-import the save.\"}");
-                 return;
-             }
-             if (!from_usb) unlink(bin_src);
+             http_install_error(sock, why); return;
          }
 
          /* Copy icon to meta directory */
@@ -11976,14 +12074,11 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
          return;
      }
 
-     /* GET /api/delete_save?idx=N -> delete a single save from disk and DB */
+     /* GET /api/delete_save?save=<path> -> delete a single save from disk and DB */
      if (strcmp(method, "GET") == 0 && strncmp(url, "/api/delete_save", 16) == 0) {
-         scan_saves();
-         int idx = -1;
-         char *p = strstr(url, "idx=");
-         if (p) idx = atoi(p + 4);
-         if (idx < 0 || idx >= g_save_count) {
-             http_json(sock, "{\"error\":\"Invalid index\"}"); return;
+         int idx = save_from_url(url);
+         if (idx < 0) {
+             http_json(sock, SAVE_GONE); return;
          }
 
          pid_t rpid = getpid();
@@ -11992,8 +12087,15 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
 
          save_entry_t *s = &g_saves[idx];
 
+         if (g_mounted && !strcmp(g_mounted_path, s->path)) {
+             g_mount_edited = 0;
+             if (unmount_save() < 0) { http_mount_error(sock); return; }
+         }
+
          /* Delete the save file */
-         unlink(s->path);
+         if (unlink(s->path) < 0) {
+             http_json(sock, "{\"error\":\"The PS5 did not let PManager delete this save\"}"); return;
+         }
          logprintf("[PManager] delete_save: %s\n", s->path);
 
          /* Delete .bin companion for PS4 */
@@ -12286,6 +12388,7 @@ static int auth_gate(int sock, const char *method, const char *url, char *req, i
                 snprintf(save_dir, sizeof(save_dir), "%s/%s", title_dir, g_saves[i].save_name);
             else
                 snprintf(save_dir, sizeof(save_dir), "%s/%s/%s", title_dir, g_saves[i].user_id, g_saves[i].save_name);
+             recursive_mkdir(save_dir);
              int cpret = copy_dir_recursive(g_mount_point, save_dir);
              if (cpret == 0) cpret = chives_write_export(g_local_copy[0] ? g_local_copy : g_mounted_path,
                                                         g_mount_point,save_dir);
